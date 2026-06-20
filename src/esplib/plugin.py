@@ -436,7 +436,11 @@ class Plugin:
     _GAME_VERSIONS = {  # Plugin header version
         'tes5': 1.71,
         'tes5le': 0.94,
-        'fo4': 0.95,
+        # FO4 must be 1.0, not the old 0.95: a 0.95 header is treated as
+        # pre-ESL, so the game/xEdit cannot resolve references to light (ESL)
+        # masters and blank the master-index byte to 0. Every vanilla/mod
+        # FO4 plugin and every xEdit-authored file uses 1.0.
+        'fo4': 1.0,
         'sf1': 0.96,
     }
     _RECORD_VERSIONS = {  # Default form version for new records
@@ -709,11 +713,20 @@ class Plugin:
             return new_record
 
     def _remap_subrecord_formids(self, record: 'Record',
-                                 source: 'Plugin') -> None:
+                                 source: Optional['Plugin'] = None,
+                                 remap_fn=None) -> None:
         """Remap master indices in subrecords that contain FormIDs.
 
         Uses the record's schema to identify FormID subrecords when
         available; falls back to a hardcoded set otherwise.
+
+        Two callers share this FormID-location walk:
+          - copy (default): `source` given, `remap_fn` None — each located
+            FormID is normalized through `source` then denormalized into this
+            plugin's master indexing.
+          - permute: `remap_fn(old_fid) -> new_fid` given — each located FormID
+            is passed through `remap_fn` verbatim (used by `sort_masters` to
+            shift high bytes when the master list is reordered).
         """
         import struct as _struct
         from .defs.types import (
@@ -730,42 +743,42 @@ class Plugin:
                 vdef = member.value_def
 
                 if isinstance(vdef, EspFormID):
-                    self._remap_at(sr, 0, source, _struct)
+                    self._remap_at(sr, 0, source, _struct, remap_fn)
 
                 elif isinstance(vdef, EspArray):
                     if isinstance(vdef.element, EspFormID):
                         # Array of FormIDs (e.g. KWDA)
                         for offset in range(0, sr.size, 4):
-                            self._remap_at(sr, offset, source, _struct)
+                            self._remap_at(sr, offset, source, _struct, remap_fn)
 
                 elif isinstance(vdef, EspStruct):
                     self._remap_struct_formids(
-                        sr, vdef, source, _struct, EspFormID)
+                        sr, vdef, source, _struct, EspFormID, remap_fn)
 
                 elif isinstance(vdef, EspAlternateTextures):
-                    self._remap_alternate_textures(sr, source, _struct)
+                    self._remap_alternate_textures(sr, source, _struct, remap_fn)
 
             else:
                 # No schema — fall back to hardcoded set
                 if (sr.signature in self._FORMID_SUBRECORD_SIGS_FALLBACK
                         and sr.size == 4):
-                    self._remap_at(sr, 0, source, _struct)
+                    self._remap_at(sr, 0, source, _struct, remap_fn)
 
                 # Alternate textures without schema
                 if sr.signature in ('MO2S', 'MO3S', 'MO4S', 'MO5S'):
-                    self._remap_alternate_textures(sr, source, _struct)
+                    self._remap_alternate_textures(sr, source, _struct, remap_fn)
 
         # VMAD: parse, remap embedded FormIDs, rewrite
-        self._remap_vmad(record, source)
+        self._remap_vmad(record, source, remap_fn)
 
 
     def _remap_struct_formids(self, sr, struct_def, source, _struct,
-                              EspFormID) -> None:
+                              EspFormID, remap_fn=None) -> None:
         """Walk struct members and remap any FormID fields."""
         offset = 0
         for field in struct_def.members:
             if isinstance(field, EspFormID):
-                self._remap_at(sr, offset, source, _struct)
+                self._remap_at(sr, offset, source, _struct, remap_fn)
             size = getattr(field, 'byte_size', None)
             if size is None:
                 size = getattr(field, 'size', None)
@@ -774,11 +787,21 @@ class Plugin:
             offset += size
 
 
-    def _remap_at(self, sr, offset: int, source: 'Plugin', _struct) -> None:
+    def _remap_at(self, sr, offset: int, source: Optional['Plugin'],
+                  _struct, remap_fn=None) -> None:
         """Remap a FormID at a byte offset within a subrecord."""
         if offset + 4 > sr.size:
             return
         old_fid = _struct.unpack_from('<I', sr.data, offset)[0]
+        if remap_fn is not None:
+            # Permutation path: shift the high byte directly (sort_masters).
+            new_fid = remap_fn(old_fid)
+            if new_fid != old_fid:
+                new_data = bytearray(sr.data)
+                _struct.pack_into('<I', new_data, offset, new_fid)
+                sr.data = new_data
+                sr.modified = True
+            return
         if self.plugin_set is not None:
             # New path: normalize then write via write_form_id
             norm_fid = source.normalize_form_id(FormID(old_fid))
@@ -792,7 +815,8 @@ class Plugin:
                 sr.data = new_data
                 sr.modified = True
 
-    def _remap_alternate_textures(self, sr, source, _struct) -> None:
+    def _remap_alternate_textures(self, sr, source, _struct,
+                                  remap_fn=None) -> None:
         """Remap FormIDs inside alternate texture data (MO2S/MO3S/MO4S/MO5S).
 
         Format: uint32 count, then repeated:
@@ -813,13 +837,14 @@ class Plugin:
             if offset + 4 > len(sr.data):
                 break
             # FormID is here
-            self._remap_at(sr, offset, source, _struct)
+            self._remap_at(sr, offset, source, _struct, remap_fn)
             offset += 4
             # 3D index
             offset += 4
 
 
-    def _remap_vmad(self, record: 'Record', source: 'Plugin') -> None:
+    def _remap_vmad(self, record: 'Record', source: Optional['Plugin'] = None,
+                    remap_fn=None) -> None:
         """Remap FormIDs inside a VMAD subrecord (Papyrus script data).
 
         The VMAD parser models the Skyrim property-type set; FO4 (and some
@@ -845,6 +870,8 @@ class Plugin:
             return
 
         def _remap(fid: int) -> int:
+            if remap_fn is not None:
+                return remap_fn(fid)
             if self.plugin_set is not None:
                 norm = source.normalize_form_id(FormID(fid))
                 return self.denormalize_form_id(norm)
@@ -854,6 +881,83 @@ class Plugin:
         vmad.remap_form_ids(_remap)
         vmad_sr.data = bytearray(vmad.to_bytes(record.signature))
         vmad_sr.modified = True
+
+
+    def _canonical_master_order(self) -> list:
+        """Master indices reordered into canonical Bethesda order: master-flagged
+        files (ESM + ESL/light) first, then ESPs, each subgroup in load order.
+
+        FO4 (and the CK/xEdit) require this ordering. A light (ESL) master left
+        stranded in the ESP section makes the engine and xEdit fail to resolve
+        references to it — they fall back to a base-game record. Master flags and
+        load-order positions come from the PluginSet when present; without one we
+        fall back to the filename extension and the existing order.
+        """
+        masters = self.header.masters
+        ps = self.plugin_set
+
+        def is_master_flagged(name: str) -> bool:
+            if ps is not None:
+                pl = ps.get_plugin(name)
+                if pl is not None:
+                    return pl.is_esm or pl.is_esl
+            n = name.lower()
+            return n.endswith('.esm') or n.endswith('.esl')
+
+        def lo_pos(name: str, orig: int) -> int:
+            if ps is not None:
+                i = ps.load_order.index_of(name)
+                if i >= 0:
+                    return i
+            return orig
+
+        return sorted(
+            range(len(masters)),
+            key=lambda i: (0 if is_master_flagged(masters[i]) else 1,
+                           lo_pos(masters[i], i)))
+
+
+    def sort_masters(self) -> bool:
+        """Reorder the master list into canonical order and remap every FormID's
+        high byte to match. Returns True if anything changed.
+
+        esplib adds masters in first-referenced order; FO4 requires them sorted
+        (master-flagged before ESP), and a stranded ESL otherwise mis-resolves
+        (see `_canonical_master_order`). Call once after the plugin is fully
+        built, just before save. Records' own FormIDs and every FormID inside
+        their subrecords are shifted through the same schema-driven walk used by
+        `copy_record`, so nothing is missed.
+        """
+        n = len(self.header.masters)
+        if n == 0:
+            return False
+        order = self._canonical_master_order()
+        if order == list(range(n)):
+            return False  # already canonical
+
+        # old master index -> new master index
+        new_pos = [0] * n
+        for new_i, old_i in enumerate(order):
+            new_pos[old_i] = new_i
+
+        def remap_fn(fid: int) -> int:
+            hi = (fid >> 24) & 0xFF
+            if hi < n:  # a master reference; self-index (== n) and 0xFF untouched
+                return (new_pos[hi] << 24) | (fid & 0xFFFFFF)
+            return fid
+
+        with self._lock:
+            for rec in self.records:
+                hi = (rec.form_id.value >> 24) & 0xFF
+                if hi < n:
+                    rec.form_id = FormID(remap_fn(rec.form_id.value))
+                    rec.modified = True
+                self._remap_subrecord_formids(rec, remap_fn=remap_fn)
+
+            self.header.masters = [self.header.masters[i] for i in order]
+            self.header.master_sizes = [
+                self.header.master_sizes[i] for i in order]
+        return True
 
 
     def _delocalize_strings(self, record: 'Record',
