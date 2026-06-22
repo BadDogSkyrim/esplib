@@ -502,8 +502,12 @@ class Plugin:
         else:
             return AbsoluteFormID(form_id.value)
 
-        lo_idx = self.plugin_set.load_order.index_of(master_name)
-        if lo_idx < 0:
+        # Map through the load order's game-style index so light (ESL/ESPFE)
+        # masters land in the 0xFE namespace and full masters are counted on
+        # their own — a raw list position overflows once there are >255 entries.
+        abs_fid = self.plugin_set.absolute_form_id(
+            master_name, form_id.object_index)
+        if abs_fid is None:
             import logging
             logging.getLogger(__name__).error(
                 "Plugin %s references master %r which is not in the "
@@ -512,7 +516,7 @@ class Plugin:
                 master_name, form_id.value)
             return AbsoluteFormID(form_id.value)
 
-        return AbsoluteFormID((lo_idx << 24) | form_id.object_index)
+        return abs_fid
 
 
     def denormalize_form_id(self, form_id: Union[BaseFormID, int]) -> int:
@@ -538,23 +542,23 @@ class Plugin:
             # No PluginSet — assume already in master-list indexing
             return form_id.value
 
-        # Look up which plugin this load-order index refers to
-        lo = self.plugin_set.load_order
-        plugins_list = list(lo)
-        if hi_byte >= len(plugins_list):
+        # Decode which load-order plugin this absolute FormID refers to,
+        # honouring the 0xFE light namespace, and the object index it carries
+        # (12-bit for light refs, 24-bit otherwise).
+        master_name = self.plugin_set.plugin_name_for_absolute(form_id.value)
+        if master_name is None:
             return form_id.value  # out of range, return as-is
-
-        master_name = plugins_list[hi_byte]
+        object_index = self.plugin_set.object_index_for_absolute(form_id.value)
 
         # Find or add this master in our master list
         for i, m in enumerate(self.header.masters):
             if m.lower() == master_name.lower():
-                return (i << 24) | form_id.object_index
+                return (i << 24) | object_index
 
         # Not found — add it lazily
         self.add_master(master_name)
         new_idx = len(self.header.masters) - 1
-        return (new_idx << 24) | form_id.object_index
+        return (new_idx << 24) | object_index
 
 
     def write_form_id(self, sr: 'SubRecord', offset: int,

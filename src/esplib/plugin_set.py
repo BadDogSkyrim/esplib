@@ -60,6 +60,8 @@ class PluginSet:
         self._loaded_full: Dict[str, bool] = {}
         # FormID -> list of (plugin_name, record) in load order
         self._override_index: Optional[Dict[int, OverrideChain]] = None
+        # Cached game-style load-order index (see _build_game_index).
+        self._game_index: Optional[tuple] = None
 
 
     @classmethod
@@ -129,8 +131,10 @@ class PluginSet:
             plugin.plugin_set = self
             self._plugins[name] = plugin
             self._loaded_full[name] = True
-            # Invalidate override index when new plugin loaded
+            # Invalidate derived indexes when a new plugin is loaded — a
+            # plugin's Light flag (read from its header) feeds the game index.
             self._override_index = None
+            self._game_index = None
             return plugin
         except Exception:
             self._plugins[name] = None
@@ -180,6 +184,83 @@ class PluginSet:
     # same as file_idx == num_masters (self-reference).
     _LOCAL_SENTINEL = 0xFF
 
+    def _is_light_plugin(self, name: str) -> bool:
+        """Whether a load-order entry occupies the 0xFE light namespace.
+
+        Light = the TES4 Light flag (covers ESPFE: an .esp with the flag) or,
+        for entries that aren't loaded, the .esl extension (which the engine
+        always treats as light).
+        """
+        p = self._plugins.get(name)
+        if p is not None:
+            return p.header.is_esl
+        return name.lower().endswith('.esl')
+
+    def _build_game_index(self) -> tuple:
+        """Map the load order to game-style indices, modelling the ESL scheme.
+
+        Full (non-light) plugins take indices 0x00..0xFD in load order; every
+        light (ESL/ESPFE) plugin shares high byte 0xFE with a 12-bit light
+        index assigned in load order among the light plugins. This is what
+        lets a real >255-plugin modlist address correctly — the raw position
+        in the list is NOT a usable master index once lights are present.
+
+        Returns (name_to_slot, full_by_ord, light_by_ord) where name_to_slot
+        maps name.lower() -> (is_light, ordinal).
+        """
+        name_to_slot: Dict[str, tuple] = {}
+        full_by_ord: Dict[int, str] = {}
+        light_by_ord: Dict[int, str] = {}
+        full_ord = 0
+        light_ord = 0
+        for name in self.load_order:
+            if self._is_light_plugin(name):
+                name_to_slot[name.lower()] = (True, light_ord)
+                light_by_ord[light_ord] = name
+                light_ord += 1
+            else:
+                name_to_slot[name.lower()] = (False, full_ord)
+                full_by_ord[full_ord] = name
+                full_ord += 1
+        return name_to_slot, full_by_ord, light_by_ord
+
+    def _game_index_maps(self) -> tuple:
+        if self._game_index is None:
+            self._game_index = self._build_game_index()
+        return self._game_index
+
+    def absolute_form_id(self, plugin_name: str,
+                         object_index: int) -> Optional[AbsoluteFormID]:
+        """Compose the absolute (load-order) FormID for a record defined in
+        `plugin_name` with the given object index. None if the plugin isn't in
+        the load order. Light plugins yield 0xFE | lightidx<<12 | obj(12-bit)."""
+        name_to_slot, _, _ = self._game_index_maps()
+        slot = name_to_slot.get(plugin_name.lower())
+        if slot is None:
+            return None
+        is_light, ordinal = slot
+        if is_light:
+            return AbsoluteFormID(
+                (0xFE << 24) | ((ordinal & 0xFFF) << 12) | (object_index & 0xFFF))
+        return AbsoluteFormID((ordinal << 24) | (object_index & 0xFFFFFF))
+
+    def plugin_name_for_absolute(self, value: int) -> Optional[str]:
+        """Inverse of absolute_form_id: which load-order plugin an absolute
+        FormID's high portion refers to (decoding the 0xFE light namespace)."""
+        _, full_by_ord, light_by_ord = self._game_index_maps()
+        hi = (value >> 24) & 0xFF
+        if hi == 0xFE:
+            return light_by_ord.get((value >> 12) & 0xFFF)
+        return full_by_ord.get(hi)
+
+    @staticmethod
+    def object_index_for_absolute(value: int) -> int:
+        """The object index carried by an absolute FormID — 12 bits for a light
+        (0xFE) reference, 24 bits otherwise."""
+        if ((value >> 24) & 0xFF) == 0xFE:
+            return value & 0xFFF
+        return value & 0xFFFFFF
+
     def _resolve_absolute_form_id(self, form_id: FormID,
                                    plugin: Plugin) -> Optional[AbsoluteFormID]:
         """Resolve a plugin-local FormID to an absolute FormID.
@@ -195,22 +276,16 @@ class PluginSet:
         num_masters = len(masters)
 
         if file_idx < num_masters:
-            # References a master -- remap to that master's load order position
-            master_name = masters[file_idx]
-            lo_idx = self.load_order.index_of(master_name)
-            if lo_idx < 0:
-                return None
-            return AbsoluteFormID((lo_idx << 24) | form_id.object_index)
+            # References a master -- map to its game-style load-order index.
+            return self.absolute_form_id(masters[file_idx],
+                                         form_id.object_index)
         elif file_idx == num_masters or file_idx == self._LOCAL_SENTINEL:
             # This plugin's own record (either the real post-save
             # file_idx or the pre-save sentinel).
-            plugin_name = None
-            if plugin.file_path:
-                plugin_name = plugin.file_path.name
-            lo_idx = self.load_order.index_of(plugin_name) if plugin_name else -1
-            if lo_idx < 0:
+            plugin_name = plugin.file_path.name if plugin.file_path else None
+            if not plugin_name:
                 return None
-            return AbsoluteFormID((lo_idx << 24) | form_id.object_index)
+            return self.absolute_form_id(plugin_name, form_id.object_index)
         else:
             # Invalid file index
             return None
