@@ -27,6 +27,52 @@ from typing import Dict, List, Optional
 
 _log = logging.getLogger(__name__)
 
+
+# --- BA2 file/dir name hash ------------------------------------------------
+# The engine resolves a file by the (dir_hash, name_hash, ext) triple, so the
+# hash is mandatory for a writer (the name table alone is not enough). It is a
+# RAW table CRC32 — poly 0xEDB88320 (reflected, the same table zlib uses) but
+# init = 0 and NO final XOR, which is the only difference from zlib's standard
+# crc32. Verified 60/60 against Fallout4 - Interface.ba2.
+
+def _make_hash_table(poly: int = 0xEDB88320) -> list:
+    table = []
+    for i in range(256):
+        c = i
+        for _ in range(8):
+            c = ((c >> 1) ^ poly) if (c & 1) else (c >> 1)
+        table.append(c & 0xFFFFFFFF)
+    return table
+
+
+_HASH_TABLE = _make_hash_table()
+
+
+def ba2_hash(s: str) -> int:
+    """The BA2 name/dir hash: raw table CRC32 of `s` lowercased, cp1252."""
+    c = 0
+    for b in s.lower().encode('cp1252', 'replace'):
+        c = ((c >> 8) ^ _HASH_TABLE[(c ^ b) & 0xFF]) & 0xFFFFFFFF
+    return c
+
+
+def _hash_path(archive_path: str) -> tuple:
+    """Split an in-archive path into (dir_hash, name_hash, ext_bytes).
+
+    `ext_bytes` is the lowercased extension WITHOUT the dot, the first 4 bytes,
+    null-padded to 4 (e.g. b'nif\\x00', b'dds\\x00'). Directory is backslash-
+    separated with no leading/trailing slash; the filename stem carries no
+    extension. Matches how Ba2Reader indexes (dir_hash, name_hash, ext)."""
+    p = archive_path.replace('/', '\\').strip('\\')
+    dir_part, sep, filename = p.rpartition('\\')
+    if '.' in filename:
+        stem, _, ext = filename.rpartition('.')
+    else:
+        stem, ext = filename, ''
+    ext_bytes = ext.lower().encode('cp1252', 'replace')[:4].ljust(4, b'\x00')
+    return ba2_hash(dir_part), ba2_hash(stem), ext_bytes
+
+
 # --- DDS header reconstruction for DX10 textures ---------------------------
 _DDS_MAGIC = b"DDS "
 _DDSD_CAPS = 0x1
@@ -103,6 +149,41 @@ def _build_dx10_dds_header(width: int, height: int, num_mips: int,
         "<I I I I I",
         dxgi_format, _D3D10_RESOURCE_DIMENSION_TEXTURE2D, 0, 1, 0)
     return _DDS_MAGIC + header + dxt10
+
+
+# Legacy FOURCC -> DXGI_FORMAT, for .dds inputs that predate the DX10 header.
+# The furrifier always writes DX10 BC7, so this is a robustness fallback.
+_FOURCC_TO_DXGI = {
+    b'DXT1': 71,   # BC1_UNORM
+    b'DXT3': 74,   # BC2_UNORM
+    b'DXT5': 77,   # BC3_UNORM
+    b'ATI2': 83,   # BC5_UNORM
+    b'BC5U': 83,
+}
+
+
+def _parse_dds(data: bytes) -> tuple:
+    """Parse a .dds into (width, height, num_mips, dxgi_format, mip_body).
+
+    `mip_body` is the raw mip pyramid (everything after the header) — exactly
+    what a DX10 BA2 chunk stores. The inverse of Ba2Reader._extract_dx10, which
+    rebuilds the header from these same fields."""
+    if data[:4] != b'DDS ':
+        raise ValueError("not a DDS file (bad magic)")
+    height = struct.unpack_from('<I', data, 12)[0]
+    width = struct.unpack_from('<I', data, 16)[0]
+    num_mips = struct.unpack_from('<I', data, 28)[0] or 1
+    fourcc = data[84:88]
+    if fourcc == b'DX10':
+        dxgi_format = struct.unpack_from('<I', data, 128)[0]
+        body = data[148:]   # 4 magic + 124 header + 20 DXT10 header
+    else:
+        dxgi_format = _FOURCC_TO_DXGI.get(fourcc)
+        if dxgi_format is None:
+            raise ValueError(
+                f"unsupported DDS fourCC {fourcc!r}; expected a DX10 header")
+        body = data[128:]   # 4 magic + 124 header
+    return width, height, num_mips, dxgi_format, body
 
 
 class _Ba2Entry:
@@ -327,3 +408,128 @@ class Ba2Reader:
 def _norm(path: str) -> str:
     """Normalize an archive path for case/slash-insensitive matching."""
     return path.replace('/', '\\').lower()
+
+
+# BA2 binary layout shared by reader and writer.
+_BA2_HEADER = '<4s I 4s I Q'          # magic, version, type, file_count, name_tbl_off
+_BA2_HEADER_SIZE = struct.calcsize(_BA2_HEADER)   # 24
+_GNRL_RECORD = '<I 4s I I Q I I I'    # name_hash, ext, dir_hash, flags, off, packed, unpacked, align
+_GNRL_RECORD_SIZE = struct.calcsize(_GNRL_RECORD)  # 36
+_DX10_TEX_HEADER = '<I 4s I B B H H H B B B B'     # +chunk records follow
+_DX10_TEX_HEADER_SIZE = struct.calcsize(_DX10_TEX_HEADER)   # 24
+_DX10_CHUNK = '<Q I I H H I'          # off, packed, unpacked, start_mip, end_mip, align
+_DX10_CHUNK_SIZE = struct.calcsize(_DX10_CHUNK)    # 24
+
+
+class Ba2Writer:
+    """Writes a Bethesda BA2 archive (Fallout 4). The inverse of Ba2Reader.
+
+    One archive holds one type: 'GNRL' (general files — add_file) or 'DX10'
+    (textures — add_dds). FO4 stores textures only in DX10 archives and
+    everything else in GNRL, so a facegen pack needs one of each.
+
+        w = Ba2Writer('GNRL')
+        w.add_file(r'Meshes\\...\\00ab.nif', nif_bytes)
+        w.write('MyMod - Main.ba2')
+    """
+
+    def __init__(self, archive_type: str = 'GNRL', *,
+                 compress: bool = True, version: int = 1):
+        if archive_type not in ('GNRL', 'DX10'):
+            raise ValueError(f"archive_type must be 'GNRL' or 'DX10', "
+                             f"got {archive_type!r}")
+        self.archive_type = archive_type
+        self.compress = compress
+        self.version = version
+        self._files: List[dict] = []
+
+
+    def _maybe_compress(self, data: bytes) -> tuple:
+        """(blob, packed_size, unpacked_size). packed_size 0 == stored — the
+        convention Ba2Reader decodes (it decompresses only when packed_size is
+        non-zero and differs from unpacked_size)."""
+        unpacked = len(data)
+        if self.compress:
+            comp = zlib.compress(data)
+            if len(comp) < unpacked:
+                return comp, len(comp), unpacked
+        return data, 0, unpacked
+
+
+    def add_file(self, archive_path: str, data: bytes) -> None:
+        """Add a general (GNRL) file by its in-archive path."""
+        if self.archive_type != 'GNRL':
+            raise ValueError("add_file is for GNRL archives; use add_dds")
+        dir_hash, name_hash, ext = _hash_path(archive_path)
+        blob, packed, unpacked = self._maybe_compress(data)
+        self._files.append({
+            'name': archive_path.replace('/', '\\').strip('\\'),
+            'name_hash': name_hash, 'dir_hash': dir_hash, 'ext': ext,
+            'blob': blob, 'packed': packed, 'unpacked': unpacked,
+        })
+
+
+    def add_dds(self, archive_path: str, dds_bytes: bytes) -> None:
+        """Add a texture (DX10) by parsing the .dds into a tex header + raw mip
+        body. v1 stores the whole mip pyramid as a single chunk."""
+        if self.archive_type != 'DX10':
+            raise ValueError("add_dds is for DX10 archives; use add_file")
+        width, height, num_mips, fmt, body = _parse_dds(dds_bytes)
+        dir_hash, name_hash, ext = _hash_path(archive_path)
+        blob, packed, unpacked = self._maybe_compress(body)
+        self._files.append({
+            'name': archive_path.replace('/', '\\').strip('\\'),
+            'name_hash': name_hash, 'dir_hash': dir_hash, 'ext': ext,
+            'blob': blob, 'packed': packed, 'unpacked': unpacked,
+            'width': width, 'height': height, 'num_mips': num_mips, 'fmt': fmt,
+        })
+
+
+    def __len__(self) -> int:
+        return len(self._files)
+
+
+    def write(self, out_path) -> None:
+        if self.archive_type == 'GNRL':
+            records_size = _GNRL_RECORD_SIZE * len(self._files)
+        else:
+            # one chunk per file in v1
+            records_size = (_DX10_TEX_HEADER_SIZE + _DX10_CHUNK_SIZE) \
+                * len(self._files)
+        data_start = _BA2_HEADER_SIZE + records_size
+
+        records = bytearray()
+        data = bytearray()
+        offset = data_start
+        for f in self._files:
+            if self.archive_type == 'GNRL':
+                records += struct.pack(
+                    _GNRL_RECORD, f['name_hash'], f['ext'], f['dir_hash'], 0,
+                    offset, f['packed'], f['unpacked'], 0)
+            else:
+                records += struct.pack(
+                    _DX10_TEX_HEADER, f['name_hash'], f['ext'], f['dir_hash'],
+                    0, 1, _DX10_CHUNK_SIZE, f['height'], f['width'],
+                    f['num_mips'], f['fmt'], 0, 0)
+                records += struct.pack(
+                    _DX10_CHUNK, offset, f['packed'], f['unpacked'],
+                    0, max(0, f['num_mips'] - 1), 0)
+            data += f['blob']
+            offset += len(f['blob'])
+
+        name_table_offset = data_start + len(data)
+        name_table = bytearray()
+        for f in self._files:
+            nm = f['name'].encode('cp1252', 'replace')
+            name_table += struct.pack('<H', len(nm)) + nm
+
+        header = struct.pack(
+            _BA2_HEADER, b'BTDX', self.version,
+            self.archive_type.encode('ascii'), len(self._files),
+            name_table_offset)
+
+        with open(out_path, 'wb') as fh:
+            fh.write(header)
+            fh.write(records)
+            fh.write(data)
+            fh.write(name_table)

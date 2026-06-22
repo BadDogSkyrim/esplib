@@ -11,13 +11,47 @@ installed. They validate that:
 import struct
 import pytest
 
-from esplib import Plugin, Ba2Reader
+from esplib import Plugin, Ba2Reader, Ba2Writer
+from esplib.ba2 import ba2_hash, _hash_path
 from esplib.strings import _language_aliases
 from esplib.game_discovery import find_game_data, find_game_file
 
 
 def _fo4_data():
     return find_game_data('fo4')
+
+
+# ---------------------------------------------------------------------------
+# Unit: BA2 file/dir hash (no game files) — pinned to verified vanilla values
+# ---------------------------------------------------------------------------
+
+
+class TestBa2Hash:
+    # Verified 60/60 against Fallout4 - Interface.ba2 (the hash is a RAW table
+    # CRC32: poly 0xEDB88320, init 0, no final XOR — NOT zlib's standard CRC32).
+
+    def test_name_hash_pin(self):
+        assert ba2_hash('bartermenu') == 0xEF32EBB6
+
+    def test_dir_hash_pin(self):
+        assert ba2_hash('interface') == 0xD2FDF873
+
+    def test_case_insensitive(self):
+        assert ba2_hash('BarterMenu') == ba2_hash('bartermenu')
+
+    def test_hash_path_splits_dir_stem_ext(self):
+        dir_hash, name_hash, ext = _hash_path(r'Interface\BarterMenu.swf')
+        assert name_hash == 0xEF32EBB6
+        assert dir_hash == 0xD2FDF873
+        assert ext == b'swf\x00'
+
+    def test_hash_path_forward_slashes_and_nif(self):
+        dir_hash, name_hash, ext = _hash_path(
+            'Meshes/Actors/Character/FaceGenData/FaceGeom/Fallout4.esm/001234.nif')
+        assert ext == b'nif\x00'
+        assert dir_hash == ba2_hash(
+            r'Meshes\Actors\Character\FaceGenData\FaceGeom\Fallout4.esm')
+        assert name_hash == ba2_hash('001234')
 
 
 # ---------------------------------------------------------------------------
@@ -39,6 +73,106 @@ class TestLanguageAliases:
 
     def test_unknown_language_passes_through(self):
         assert _language_aliases('klingon') == ['klingon']
+
+
+# ---------------------------------------------------------------------------
+# Unit: GNRL Ba2Writer round-trips through Ba2Reader (no game files)
+# ---------------------------------------------------------------------------
+
+
+class TestBa2WriterGnrl:
+
+    def test_roundtrip_stored_and_compressed(self, tmp_path):
+        big = b'ABCD' * 2000          # compresses well -> stored compressed
+        small = bytes(range(7))       # tiny -> stored uncompressed
+        nif_path = (r'Meshes\Actors\Character\FaceGenData\FaceGeom'
+                    r'\Fallout4.esm\00012345.nif')
+        bin_path = r'Data\foo.bin'
+
+        w = Ba2Writer('GNRL')
+        w.add_file(nif_path, big)
+        w.add_file(bin_path, small)
+        out = tmp_path / 'Test - Main.ba2'
+        w.write(out)
+
+        with Ba2Reader(out) as r:
+            assert r.archive_type == 'GNRL'
+            assert len(r.list_files()) == 2
+            # case- and slash-insensitive lookup, like the reader's own API
+            assert r.has_file(nif_path.replace('\\', '/').lower())
+            assert r.read_file(nif_path) == big
+            assert r.read_file(bin_path) == small
+
+    def test_no_compress_stores_verbatim(self, tmp_path):
+        data = b'ZZZZ' * 2000
+        w = Ba2Writer('GNRL', compress=False)
+        w.add_file(r'a\b.bin', data)
+        out = tmp_path / 'NoComp - Main.ba2'
+        w.write(out)
+        with Ba2Reader(out) as r:
+            assert r.read_file(r'a\b.bin') == data
+
+    def test_reject_dds_in_gnrl(self, tmp_path):
+        w = Ba2Writer('GNRL')
+        with pytest.raises(ValueError):
+            w.add_dds(r'x\y.dds', b'DDS ')
+
+
+# ---------------------------------------------------------------------------
+# Unit: DX10 Ba2Writer round-trips through Ba2Reader (no game files)
+# ---------------------------------------------------------------------------
+
+
+def _make_dx10_dds(width, height, num_mips, fmt, body):
+    """A minimal DX10-headed .dds: magic + 124-byte DDS_HEADER + 20-byte
+    DXT10 header + raw mip body. Built independently of Ba2Reader so the
+    round-trip actually exercises the writer's own DDS parser."""
+    pixelformat = struct.pack('<I I 4s I I I I I',
+                              32, 0x4, b'DX10', 0, 0, 0, 0, 0)  # FOURCC=DX10
+    header = struct.pack('<7I 44s 32s 5I',
+                         124, 0x1007, height, width, len(body), 0, num_mips,
+                         b'\x00' * 44, pixelformat, 0x1000, 0, 0, 0, 0)
+    dxt10 = struct.pack('<5I', fmt, 3, 0, 1, 0)  # dxgiFormat, dim=TEXTURE2D,...
+    return b'DDS ' + header + dxt10 + body
+
+
+class TestBa2WriterDx10:
+
+    def test_roundtrip_stored_and_compressed(self, tmp_path):
+        from esplib.ba2 import _parse_dds
+        # BC7 (fmt 98): 16 bytes/block. 8x8 = 2x2 blocks = 64 bytes (patterned,
+        # stored); 256x256 = 64x64 blocks = 65536 bytes (zeros, compressed).
+        small_body = bytes((i * 7) % 256 for i in range(64))
+        big_body = b'\x00' * (64 * 64 * 16)
+        dds_a = _make_dx10_dds(8, 8, 1, 98, small_body)
+        dds_b = _make_dx10_dds(256, 256, 1, 98, big_body)
+        path_a = (r'Textures\Actors\Character\FaceCustomization'
+                  r'\Fallout4.esm\00ab_d.dds')
+        path_b = r'Textures\test\big_d.dds'
+
+        w = Ba2Writer('DX10')
+        w.add_dds(path_a, dds_a)
+        w.add_dds(path_b, dds_b)
+        out = tmp_path / 'Test - Textures.ba2'
+        w.write(out)
+
+        with Ba2Reader(out) as r:
+            assert r.archive_type == 'DX10'
+            assert len(r.list_files()) == 2
+            recon_a = r.read_file(path_a)
+            recon_b = r.read_file(path_b)
+
+        wa, ha, ma, fa, ba = _parse_dds(recon_a)
+        assert (wa, ha, ma, fa) == (8, 8, 1, 98)
+        assert ba == small_body
+        wb, hb, mb, fb, bb = _parse_dds(recon_b)
+        assert (wb, hb, mb, fb) == (256, 256, 1, 98)
+        assert bb == big_body
+
+    def test_reject_file_in_dx10(self, tmp_path):
+        w = Ba2Writer('DX10')
+        with pytest.raises(ValueError):
+            w.add_file(r'x\y.nif', b'data')
 
 
 # ---------------------------------------------------------------------------

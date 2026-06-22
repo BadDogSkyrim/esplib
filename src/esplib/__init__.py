@@ -18,7 +18,7 @@ from .helpers import (
 )
 from .vmad import VmadData, VmadScript, VmadProperty, VmadObject
 from .bsa import BsaReader
-from .ba2 import Ba2Reader
+from .ba2 import Ba2Reader, Ba2Writer
 
 __version__ = "0.2.0"
 __all__ = [
@@ -34,5 +34,5 @@ __all__ = [
     "glob_value", "glob_set_value", "glob_copy_as",
     "race_height",
     "VmadData", "VmadScript", "VmadProperty", "VmadObject",
-    "BsaReader", "Ba2Reader",
+    "BsaReader", "Ba2Reader", "Ba2Writer",
 ]
