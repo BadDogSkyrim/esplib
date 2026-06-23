@@ -117,6 +117,20 @@ class TestBa2WriterGnrl:
         with pytest.raises(ValueError):
             w.add_dds(r'x\y.dds', b'DDS ')
 
+    def test_record_matches_vanilla_field_values(self, tmp_path):
+        # The engine's index parser requires flags=0x00100100 and the
+        # 0xBAADF00D tail sentinel; writing 0 crashed FO4 at archive
+        # registration (BSResource::Archive2::Index::AddDataFromReader).
+        w = Ba2Writer('GNRL')
+        w.add_file(r'Meshes\a\00.nif', b'data' * 100)
+        out = tmp_path / 'V - Main.ba2'
+        w.write(out)
+        raw = out.read_bytes()
+        nh, ext, dh, flags, off, packed, unpacked, align = \
+            struct.unpack('<I 4s I I Q I I I', raw[24:24 + 36])
+        assert flags == 0x00100100
+        assert align == 0xBAADF00D
+
 
 # ---------------------------------------------------------------------------
 # Unit: DX10 Ba2Writer round-trips through Ba2Reader (no game files)
@@ -173,6 +187,23 @@ class TestBa2WriterDx10:
         w = Ba2Writer('DX10')
         with pytest.raises(ValueError):
             w.add_file(r'x\y.nif', b'data')
+
+    def test_dx10_record_matches_vanilla_field_values(self, tmp_path):
+        # tileMode=8 and the 0xBAADF00D chunk tail are constant in vanilla
+        # DX10 archives; match them so the engine doesn't reject Textures.ba2.
+        body = bytes((i * 7) % 256 for i in range(64))
+        w = Ba2Writer('DX10')
+        w.add_dds(r'Textures\a\00_d.dds', _make_dx10_dds(8, 8, 1, 98, body))
+        out = tmp_path / 'V - Textures.ba2'
+        w.write(out)
+        raw = out.read_bytes()
+        (nh, ext, dh, unk8, nchunks, chunk_hdr, h, wd, mips, fmt, cube,
+         tile) = struct.unpack('<I 4s I B B H H H B B B B', raw[24:24 + 24])
+        assert tile == 8
+        assert chunk_hdr == 24
+        coff, cpacked, cunpacked, smip, emip, calign = \
+            struct.unpack('<Q I I H H I', raw[48:48 + 24])
+        assert calign == 0xBAADF00D
 
 
 # ---------------------------------------------------------------------------

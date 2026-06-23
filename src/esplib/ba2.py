@@ -420,6 +420,15 @@ _DX10_TEX_HEADER_SIZE = struct.calcsize(_DX10_TEX_HEADER)   # 24
 _DX10_CHUNK = '<Q I I H H I'          # off, packed, unpacked, start_mip, end_mip, align
 _DX10_CHUNK_SIZE = struct.calcsize(_DX10_CHUNK)    # 24
 
+# Field VALUES the FO4 engine's archive-index parser requires — verified
+# constant across every record of vanilla Fallout4 - Interface.ba2 (GNRL) and
+# Fallout4 - Textures1.ba2 (DX10). Writing 0 here (which the reader tolerates)
+# makes the engine build a corrupt index entry and crash at registration time,
+# so the writer must reproduce them exactly.
+_GNRL_FLAGS = 0x00100100      # the GNRL record "flags" dword (always this)
+_BAADF00D = 0xBAADF00D        # alignment sentinel in the record / chunk tail
+_DX10_TILE_MODE = 8           # vanilla DX10 tex-header tileMode byte
+
 
 class Ba2Writer:
     """Writes a Bethesda BA2 archive (Fallout 4). The inverse of Ba2Reader.
@@ -504,16 +513,16 @@ class Ba2Writer:
         for f in self._files:
             if self.archive_type == 'GNRL':
                 records += struct.pack(
-                    _GNRL_RECORD, f['name_hash'], f['ext'], f['dir_hash'], 0,
-                    offset, f['packed'], f['unpacked'], 0)
+                    _GNRL_RECORD, f['name_hash'], f['ext'], f['dir_hash'],
+                    _GNRL_FLAGS, offset, f['packed'], f['unpacked'], _BAADF00D)
             else:
                 records += struct.pack(
                     _DX10_TEX_HEADER, f['name_hash'], f['ext'], f['dir_hash'],
                     0, 1, _DX10_CHUNK_SIZE, f['height'], f['width'],
-                    f['num_mips'], f['fmt'], 0, 0)
+                    f['num_mips'], f['fmt'], 0, _DX10_TILE_MODE)
                 records += struct.pack(
                     _DX10_CHUNK, offset, f['packed'], f['unpacked'],
-                    0, max(0, f['num_mips'] - 1), 0)
+                    0, max(0, f['num_mips'] - 1), _BAADF00D)
             data += f['blob']
             offset += len(f['blob'])
 
