@@ -10,9 +10,18 @@ installed. They validate that:
 
 import struct
 import pytest
+from pathlib import Path
 
 from esplib import Plugin, Ba2Reader, Ba2Writer
 from esplib.ba2 import ba2_hash, _hash_path
+
+# Small known-good archives built with Bethesda's Archive2.exe (genuine engine
+# format), committed so the writer can be checked against real ground truth
+# without a game install. fixture_gnrl holds one 64-byte stub nif; fixture_dx10
+# holds one 4x4 BC7 single-mip dds (16-byte body, bytes(range(16))).
+FIXTURES = Path(__file__).parent / "fixtures"
+GNRL_FIXTURE = FIXTURES / "fixture_gnrl.ba2"
+DX10_FIXTURE = FIXTURES / "fixture_dx10.ba2"
 from esplib.strings import _language_aliases
 from esplib.game_discovery import find_game_data, find_game_file
 
@@ -117,19 +126,31 @@ class TestBa2WriterGnrl:
         with pytest.raises(ValueError):
             w.add_dds(r'x\y.dds', b'DDS ')
 
-    def test_record_matches_vanilla_field_values(self, tmp_path):
-        # The engine's index parser requires flags=0x00100100 and the
+    def test_record_matches_archive2_field_values(self, tmp_path):
+        # The engine's index parser requires the GNRL `flags` dword and the
         # 0xBAADF00D tail sentinel; writing 0 crashed FO4 at archive
-        # registration (BSResource::Archive2::Index::AddDataFromReader).
+        # registration (BSResource::Archive2::Index::AddDataFromReader). Derive
+        # the expected values from the Archive2-built fixture, don't hardcode.
+        vraw = GNRL_FIXTURE.read_bytes()
+        _, _, _, v_flags, _, _, _, v_align = \
+            struct.unpack('<I 4s I I Q I I I', vraw[24:24 + 36])
+
         w = Ba2Writer('GNRL')
         w.add_file(r'Meshes\a\00.nif', b'data' * 100)
         out = tmp_path / 'V - Main.ba2'
         w.write(out)
-        raw = out.read_bytes()
-        nh, ext, dh, flags, off, packed, unpacked, align = \
-            struct.unpack('<I 4s I I Q I I I', raw[24:24 + 36])
-        assert flags == 0x00100100
-        assert align == 0xBAADF00D
+        _, _, _, flags, _, _, _, align = \
+            struct.unpack('<I 4s I I Q I I I', out.read_bytes()[24:24 + 36])
+        assert flags == v_flags
+        assert align == v_align
+
+    def test_reader_reads_archive2_gnrl(self):
+        # Cross-tool: our reader extracts a genuine Archive2 GNRL archive,
+        # decompressing correctly back to the original stub bytes.
+        with Ba2Reader(GNRL_FIXTURE) as r:
+            assert r.archive_type == 'GNRL'
+            (name,) = r.list_files()
+            assert r.read_file(name) == b'STUBNIF\x00' * 8
 
 
 # ---------------------------------------------------------------------------
@@ -188,22 +209,39 @@ class TestBa2WriterDx10:
         with pytest.raises(ValueError):
             w.add_file(r'x\y.nif', b'data')
 
-    def test_dx10_record_matches_vanilla_field_values(self, tmp_path):
-        # tileMode=8 and the 0xBAADF00D chunk tail are constant in vanilla
-        # DX10 archives; match them so the engine doesn't reject Textures.ba2.
+    def test_dx10_record_matches_archive2_field_values(self, tmp_path):
+        # tileMode, chunk-header size and the 0xBAADF00D chunk tail must match
+        # the engine's expectation, or it rejects Textures.ba2. Expected values
+        # come from the Archive2-built DX10 fixture.
+        vraw = DX10_FIXTURE.read_bytes()
+        (_, _, _, _, _, v_chunk_hdr, _, _, _, _, _, v_tile) = \
+            struct.unpack('<I 4s I B B H H H B B B B', vraw[24:24 + 24])
+        _, _, _, _, _, v_calign = struct.unpack('<Q I I H H I', vraw[48:48 + 24])
+
         body = bytes((i * 7) % 256 for i in range(64))
         w = Ba2Writer('DX10')
         w.add_dds(r'Textures\a\00_d.dds', _make_dx10_dds(8, 8, 1, 98, body))
         out = tmp_path / 'V - Textures.ba2'
         w.write(out)
         raw = out.read_bytes()
-        (nh, ext, dh, unk8, nchunks, chunk_hdr, h, wd, mips, fmt, cube,
-         tile) = struct.unpack('<I 4s I B B H H H B B B B', raw[24:24 + 24])
-        assert tile == 8
-        assert chunk_hdr == 24
-        coff, cpacked, cunpacked, smip, emip, calign = \
-            struct.unpack('<Q I I H H I', raw[48:48 + 24])
-        assert calign == 0xBAADF00D
+        (_, _, _, _, _, chunk_hdr, _, _, _, _, _, tile) = \
+            struct.unpack('<I 4s I B B H H H B B B B', raw[24:24 + 24])
+        _, _, _, _, _, calign = struct.unpack('<Q I I H H I', raw[48:48 + 24])
+        assert tile == v_tile
+        assert chunk_hdr == v_chunk_hdr
+        assert calign == v_calign
+
+    def test_reader_reads_archive2_dx10(self):
+        # Cross-tool: our reader rebuilds a DDS from a genuine Archive2 DX10
+        # archive; metadata + mip body match what went in.
+        with Ba2Reader(DX10_FIXTURE) as r:
+            assert r.archive_type == 'DX10'
+            (name,) = r.list_files()
+            dds = r.read_file(name)
+        from esplib.ba2 import _parse_dds
+        w, h, mips, fmt, body = _parse_dds(dds)
+        assert (w, h, mips, fmt) == (4, 4, 1, 98)
+        assert body == bytes(range(16))
 
 
 # ---------------------------------------------------------------------------
