@@ -209,6 +209,46 @@ class TestBa2WriterDx10:
         with pytest.raises(ValueError):
             w.add_file(r'x\y.nif', b'data')
 
+    def test_multimip_splits_into_streaming_chunks(self, tmp_path):
+        # A single all-mips chunk loads every texture at full res and tanks
+        # framerate; the engine streams mips per chunk. Match Archive2: mip0,
+        # mip1, then the tail — 3 chunks for a texture with >=3 mips.
+        def bc7_size(w, h, m):
+            t = 0
+            for i in range(m):
+                mw, mh = max(1, w >> i), max(1, h >> i)
+                t += max(1, (mw + 3) // 4) * max(1, (mh + 3) // 4) * 16
+            return t
+
+        mips = 7                              # 64x64 -> 7 mips
+        body = bytes((i * 13 + 1) % 256 for i in range(bc7_size(64, 64, mips)))
+        dds = _make_dx10_dds(64, 64, mips, 98, body)
+        path = r'Textures\a\m_d.dds'
+        w = Ba2Writer('DX10')
+        w.add_dds(path, dds)
+        out = tmp_path / 'M - Textures.ba2'
+        w.write(out)
+
+        raw = out.read_bytes()
+        (_, _, _, _, nchunks, *_rest) = \
+            struct.unpack('<I 4s I B B H H H B B B B', raw[24:24 + 24])
+        assert nchunks == 3
+        # chunk start/end mips: (0,0), (1,1), (2,6)
+        spans = []
+        base = 24 + 24
+        for c in range(3):
+            _o, _p, _u, smip, emip, _al = \
+                struct.unpack('<Q I I H H I', raw[base + c*24: base + c*24 + 24])
+            spans.append((smip, emip))
+        assert spans == [(0, 0), (1, 1), (2, 6)]
+
+        # And it still round-trips: reader concatenates chunks back to the body.
+        with Ba2Reader(out) as r:
+            from esplib.ba2 import _parse_dds
+            wd, ht, m, fmt, rbody = _parse_dds(r.read_file(path))
+        assert (wd, ht, m, fmt) == (64, 64, mips, 98)
+        assert rbody == body
+
     def test_dx10_record_matches_archive2_field_values(self, tmp_path):
         # tileMode, chunk-header size and the 0xBAADF00D chunk tail must match
         # the engine's expectation, or it rejects Textures.ba2. Expected values

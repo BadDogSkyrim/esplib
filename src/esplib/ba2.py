@@ -186,6 +186,47 @@ def _parse_dds(data: bytes) -> tuple:
     return width, height, num_mips, dxgi_format, body
 
 
+def _mip_byte_sizes(width: int, height: int, num_mips: int,
+                    dxgi_format: int) -> list:
+    """Byte size of each mip level, largest first. Block-compressed formats
+    round dimensions up to 4x4 blocks; uncompressed use bytes-per-pixel."""
+    block = _BC_BLOCK_BYTES.get(dxgi_format)
+    bpp = _UNCOMPRESSED_BPP.get(dxgi_format, 4)
+    sizes = []
+    for m in range(max(1, num_mips)):
+        w = max(1, width >> m)
+        h = max(1, height >> m)
+        if block is not None:
+            sizes.append(max(1, (w + 3) // 4) * max(1, (h + 3) // 4) * block)
+        else:
+            sizes.append(w * h * bpp)
+    return sizes
+
+
+def _split_mip_chunks(body: bytes, width: int, height: int, num_mips: int,
+                      dxgi_format: int) -> list:
+    """Split a mip pyramid into FO4's streaming chunk layout: mip 0, mip 1, then
+    the remaining mips bundled — i.e. [(start_mip, end_mip, bytes), ...], up to
+    3 chunks (matches Archive2 / vanilla). Splitting per-mip lets the engine
+    stream low mips cheaply; a single all-mips chunk forces a full-resolution
+    load of every texture and tanks framerate at scale. Falls back to one chunk
+    spanning all mips if the computed sizes don't sum to the body (e.g. an
+    unexpected/array/cubemap layout) — correctness over the optimization."""
+    n = max(1, num_mips)
+    sizes = _mip_byte_sizes(width, height, n, dxgi_format)
+    if sum(sizes) != len(body):
+        return [(0, n - 1, body)]
+    slices, off = [], 0
+    for s in sizes:
+        slices.append(body[off:off + s])
+        off += s
+    n_chunks = min(3, n)
+    groups = [(c, c, slices[c]) for c in range(n_chunks - 1)]
+    tail = n_chunks - 1
+    groups.append((tail, n - 1, b''.join(slices[tail:])))
+    return groups
+
+
 class _Ba2Entry:
     """Metadata for a single file in a BA2 archive."""
 
@@ -480,16 +521,21 @@ class Ba2Writer:
 
     def add_dds(self, archive_path: str, dds_bytes: bytes) -> None:
         """Add a texture (DX10) by parsing the .dds into a tex header + raw mip
-        body. v1 stores the whole mip pyramid as a single chunk."""
+        body, split into FO4's streaming chunk layout (see _split_mip_chunks)."""
         if self.archive_type != 'DX10':
             raise ValueError("add_dds is for DX10 archives; use add_file")
         width, height, num_mips, fmt, body = _parse_dds(dds_bytes)
         dir_hash, name_hash, ext = _hash_path(archive_path)
-        blob, packed, unpacked = self._maybe_compress(body)
+        chunks = []
+        for start_mip, end_mip, raw in _split_mip_chunks(
+                body, width, height, num_mips, fmt):
+            blob, packed, unpacked = self._maybe_compress(raw)
+            chunks.append({'blob': blob, 'packed': packed, 'unpacked': unpacked,
+                           'start_mip': start_mip, 'end_mip': end_mip})
         self._files.append({
             'name': archive_path.replace('/', '\\').strip('\\'),
             'name_hash': name_hash, 'dir_hash': dir_hash, 'ext': ext,
-            'blob': blob, 'packed': packed, 'unpacked': unpacked,
+            'chunks': chunks,
             'width': width, 'height': height, 'num_mips': num_mips, 'fmt': fmt,
         })
 
@@ -502,9 +548,9 @@ class Ba2Writer:
         if self.archive_type == 'GNRL':
             records_size = _GNRL_RECORD_SIZE * len(self._files)
         else:
-            # one chunk per file in v1
-            records_size = (_DX10_TEX_HEADER_SIZE + _DX10_CHUNK_SIZE) \
-                * len(self._files)
+            records_size = sum(
+                _DX10_TEX_HEADER_SIZE + _DX10_CHUNK_SIZE * len(f['chunks'])
+                for f in self._files)
         data_start = _BA2_HEADER_SIZE + records_size
 
         records = bytearray()
@@ -515,16 +561,20 @@ class Ba2Writer:
                 records += struct.pack(
                     _GNRL_RECORD, f['name_hash'], f['ext'], f['dir_hash'],
                     _GNRL_FLAGS, offset, f['packed'], f['unpacked'], _BAADF00D)
+                data += f['blob']
+                offset += len(f['blob'])
             else:
+                chunks = f['chunks']
                 records += struct.pack(
                     _DX10_TEX_HEADER, f['name_hash'], f['ext'], f['dir_hash'],
-                    0, 1, _DX10_CHUNK_SIZE, f['height'], f['width'],
+                    0, len(chunks), _DX10_CHUNK_SIZE, f['height'], f['width'],
                     f['num_mips'], f['fmt'], 0, _DX10_TILE_MODE)
-                records += struct.pack(
-                    _DX10_CHUNK, offset, f['packed'], f['unpacked'],
-                    0, max(0, f['num_mips'] - 1), _BAADF00D)
-            data += f['blob']
-            offset += len(f['blob'])
+                for ch in chunks:
+                    records += struct.pack(
+                        _DX10_CHUNK, offset, ch['packed'], ch['unpacked'],
+                        ch['start_mip'], ch['end_mip'], _BAADF00D)
+                    data += ch['blob']
+                    offset += len(ch['blob'])
 
         name_table_offset = data_start + len(data)
         name_table = bytearray()
