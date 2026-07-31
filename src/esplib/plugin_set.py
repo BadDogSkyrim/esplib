@@ -106,6 +106,27 @@ class PluginSet:
         """Find the file path for a plugin name."""
         return self.load_order.plugin_path(name)
 
+    def invalidate(self) -> None:
+        """Drop every index derived from the load order.
+
+        Call this after mutating `load_order.plugins` or `_plugins`
+        directly — adding an in-memory plugin, removing one, or changing
+        a plugin's Light flag. Both indexes must go together:
+
+        - `_override_index` maps absolute FormID -> override chain.
+        - `_game_index` maps plugin name -> load-order slot, and backs
+          `absolute_form_id()`. A plugin that isn't in it has no slot,
+          so `absolute_form_id()` returns None and every FormID that
+          plugin defines becomes unresolvable — including the ones it
+          references itself.
+
+        Clearing only the first is the subtle failure: override lookups
+        for records from *other* plugins keep working, so the breakage
+        shows up only for the newly-added plugin's own records.
+        """
+        self._override_index = None
+        self._game_index = None
+
     def load_plugin(self, name: str, full: bool = True,
                     only_signatures: Optional[set] = None) -> Optional[Plugin]:
         """Load a single plugin by name.
@@ -133,8 +154,7 @@ class PluginSet:
             self._loaded_full[name] = True
             # Invalidate derived indexes when a new plugin is loaded — a
             # plugin's Light flag (read from its header) feeds the game index.
-            self._override_index = None
-            self._game_index = None
+            self.invalidate()
             return plugin
         except Exception:
             self._plugins[name] = None

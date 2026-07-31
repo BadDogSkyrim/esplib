@@ -217,7 +217,10 @@ def _build_plugin_set(plugin_path, data_dir=None):
     ps._plugins[plugin_name] = target
     ps._loaded_full[plugin_name] = True
     target.plugin_set = ps
-    ps._override_index = None
+    # Both derived indexes, not just the override chain: the injected
+    # plugin's real Light flag can differ from the extension-based guess
+    # _build_game_index() had to make while it was unloaded.
+    ps.invalidate()
 
     return ps, target
 
