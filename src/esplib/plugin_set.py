@@ -176,8 +176,26 @@ class PluginSet:
         return self._plugins.get(name)
 
     def _build_override_index(self) -> None:
-        """Build the FormID -> override chain index."""
-        self._override_index = {}
+        """Build the FormID -> override chain index.
+
+        Built into a local dict and published in one assignment at the
+        end. Assigning `self._override_index = {}` up front and filling
+        it in place made the half-built index visible to other threads
+        the moment it was created: a concurrent reader would see a
+        non-None index, look up a FormID that hadn't been added yet, and
+        get None back. Nothing raised — the caller just saw an
+        unresolvable reference.
+
+        That is not hypothetical. Previewing an NPC while a Run's
+        FaceGen phase was in flight (separate QThreads, one shared
+        PluginSet) resolved the NPC's race but not the head parts that
+        race's Head Data points at, so the bake produced a nif with
+        eyes and hair and no head.
+
+        Two threads racing here now both build a complete index and the
+        last assignment wins — duplicated work, never a partial read.
+        """
+        index: Dict[int, OverrideChain] = {}
 
         for plugin_name in self.load_order:
             plugin = self._plugins.get(plugin_name)
@@ -194,9 +212,11 @@ class PluginSet:
 
                 fid_val = abs_fid.value
 
-                if fid_val not in self._override_index:
-                    self._override_index[fid_val] = OverrideChain()
-                self._override_index[fid_val].add(plugin_name, record)
+                if fid_val not in index:
+                    index[fid_val] = OverrideChain()
+                index[fid_val].add(plugin_name, record)
+
+        self._override_index = index
 
     # 0xFF is the save-time sentinel for "this plugin's own new record"
     # used by Plugin.get_next_form_id() — the real file index gets
@@ -316,21 +336,33 @@ class PluginSet:
         Returns an OverrideChain where [0] is the base and [-1] is the winner.
         Returns None if the FormID is not found in any loaded plugin.
         """
-        if self._override_index is None:
+        # Read the index into a local before using it. Another thread
+        # can call invalidate() between the None-check and the lookup,
+        # which would otherwise be an AttributeError on None.
+        index = self._override_index
+        if index is None:
             self._build_override_index()
+            index = self._override_index
+            if index is None:      # invalidated again mid-build
+                return None
 
         fid_val = form_id.value if isinstance(form_id, BaseFormID) else form_id
-        return self._override_index.get(fid_val)
+        return index.get(fid_val)
 
     def overridden_records(self):
         """Iterate all FormIDs that have more than one record (overrides).
 
         Yields (absolute_form_id: int, chain: OverrideChain) tuples.
         """
-        if self._override_index is None:
+        # Same local-read discipline as get_override_chain: iterating
+        # self._override_index directly would raise if another thread
+        # invalidated it mid-iteration.
+        index = self._override_index
+        if index is None:
             self._build_override_index()
+            index = self._override_index or {}
 
-        for fid, chain in self._override_index.items():
+        for fid, chain in index.items():
             if len(chain) > 1:
                 yield fid, chain
 
