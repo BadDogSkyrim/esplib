@@ -550,15 +550,36 @@ class Plugin:
             return form_id.value  # out of range, return as-is
         object_index = self.plugin_set.object_index_for_absolute(form_id.value)
 
+        # A reference to one of our OWN records. Not a master (a plugin
+        # cannot master itself, and add_master refuses the self-add), so
+        # return the local sentinel and let write_form_id register a
+        # save-time fixup that stamps the real self index.
+        #
+        # Falling through to the lazy-add below silently produced
+        # `len(masters) - 1` — the last *existing* master — so a
+        # self-reference came back pointing at an unrelated plugin. Live
+        # symptom: after a patch was saved (which stamps local FormIDs
+        # from the sentinel to a concrete self index), re-furrifying an
+        # NPC wrote its RNAM as a reference into whatever plugin sat
+        # last in the master list, and the facegen bake produced a
+        # headless nif with no error anywhere.
+        if (self.file_path is not None
+                and master_name.lower() == self.file_path.name.lower()):
+            return (self._LOCAL_SENTINEL << 24) | object_index
+
         # Find or add this master in our master list
         for i, m in enumerate(self.header.masters):
             if m.lower() == master_name.lower():
                 return (i << 24) | object_index
 
-        # Not found — add it lazily
+        # Not found — add it lazily. add_master can decline (it refuses
+        # a self-add), so confirm it landed rather than trusting
+        # len(masters) - 1.
         self.add_master(master_name)
-        new_idx = len(self.header.masters) - 1
-        return (new_idx << 24) | object_index
+        for i, m in enumerate(self.header.masters):
+            if m.lower() == master_name.lower():
+                return (i << 24) | object_index
+        return form_id.value
 
 
     def write_form_id(self, sr: 'SubRecord', offset: int,
@@ -587,8 +608,12 @@ class Plugin:
         sr.data = new_data
         sr.modified = True
 
-        hi_byte = (form_id.value >> 24) & 0xFF
-        if hi_byte == self._LOCAL_SENTINEL:
+        # Queue on what was actually WRITTEN, not on the input. A
+        # self-reference arrives as an AbsoluteFormID carrying a
+        # load-order index, and denormalize turns it into the sentinel —
+        # keying off the input would miss it and leave the sentinel on
+        # disk, unstamped.
+        if (raw >> 24) & 0xFF == self._LOCAL_SENTINEL:
             self._local_formid_fixups.append((sr, offset))
 
 
