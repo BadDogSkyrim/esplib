@@ -91,3 +91,106 @@ def test_real_master_reference_still_resolves(injected_patch):
         ps.absolute_form_id("Beta.esm", 0x001234))
     assert patch.header.masters[raw >> 24].lower() == "beta.esm"
     assert (raw & 0xFFFFFF) == 0x001234
+
+
+# ---------------------------------------------------------------------
+# The same hazard on the NORMALIZE side, for a patch that is not (yet)
+# in the load order.
+#
+# A file index of len(masters) means "one of my own records".
+# normalize_form_id resolves that by looking the plugin's own filename up
+# in the load order -- which fails for a patch still being built, before
+# it is injected. It used to hand back the raw value, and the raw self
+# index then read as a LOAD-ORDER slot downstream, resolving to whatever
+# unrelated plugin happened to sit there.
+#
+# Only reachable after a save, for the reason in the module docstring:
+# saving stamps the sentinel with a concrete self index, so the sentinel
+# check above stops matching and the value reaches this path.
+# ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def uninjected_patch(tmp_path):
+    """A patch whose masters are in the load order but which is NOT
+    itself listed -- and where the load-order slot equal to the patch's
+    self index is occupied by an unrelated plugin, so a leaked raw value
+    resolves to something real and wrong."""
+    lo = LoadOrder.from_list([], data_dir=str(tmp_path), game_id="tes5")
+    ps = PluginSet(lo)
+
+    masters = ["Alpha.esm", "Beta.esm", "Gamma.esm"]
+    # Delta lands at load-order slot 3 == the patch's self index.
+    for name in masters + ["Delta.esm"]:
+        m = Plugin.new_plugin(tmp_path / name)
+        m.plugin_set = ps
+        ps.load_order.plugins.append(name)
+        ps._plugins[name] = m
+        ps._loaded_full[name] = True
+
+    patch = Plugin.new_plugin(tmp_path / "Patch.esp")
+    patch.plugin_set = ps
+    for name in masters:
+        patch.add_master(name)
+    ps.invalidate()
+    return ps, patch
+
+
+def _self_ref(patch, obj_id=0x000808):
+    """A FormID as it looks after save-time stamping: the patch's own
+    self index in the high byte instead of the sentinel."""
+    return (len(patch.header.masters) << 24) | obj_id
+
+
+def test_uninjected_self_reference_normalizes_to_the_sentinel(
+        uninjected_patch):
+    _ps, patch = uninjected_patch
+    norm = patch.normalize_form_id(_self_ref(patch))
+    assert (norm.value >> 24) == patch._LOCAL_SENTINEL, (
+        f"self-reference normalized to 0x{norm.value:08X}; expected the "
+        f"local sentinel")
+    assert (norm.value & 0xFFFFFF) == 0x000808
+
+
+def test_uninjected_self_reference_does_not_become_another_plugin(
+        uninjected_patch):
+    """The concrete failure: the patch's own record came back as the
+    plugin occupying that load-order slot."""
+    ps, patch = uninjected_patch
+    delta = ps.absolute_form_id("Delta.esm", 0x000808)
+    norm = patch.normalize_form_id(_self_ref(patch))
+    assert norm.value != delta.value, \
+        "own record aliased Delta.esm, the plugin at that load-order slot"
+
+
+def test_uninjected_self_reference_round_trips(uninjected_patch):
+    """normalize -> write must land back on the sentinel and be queued
+    for save-time stamping, not silently point elsewhere."""
+    _ps, patch = uninjected_patch
+    rec = patch.new_record("NPC_", edid="Someone")
+    patch.add_record(rec)
+    sr = rec.add_subrecord("RNAM", b"\x00\x00\x00\x00")
+
+    patch.write_form_id(sr, 0, patch.normalize_form_id(_self_ref(patch)))
+
+    assert (sr.get_uint32() >> 24) == patch._LOCAL_SENTINEL
+    assert (sr.get_uint32() & 0xFFFFFF) == 0x000808
+    assert any(entry[0] is sr for entry in patch._local_formid_fixups)
+
+
+def test_uninjected_master_reference_is_unaffected(uninjected_patch):
+    """Only the self-index case changes; a real master still resolves,
+    and a genuinely unresolvable master still falls through."""
+    ps, patch = uninjected_patch
+    norm = patch.normalize_form_id(0x01001234)   # master index 1 = Beta
+    assert norm.value == ps.absolute_form_id("Beta.esm", 0x001234).value
+
+
+def test_injected_self_reference_still_uses_the_load_order(injected_patch):
+    """When the patch IS in the load order there is a real absolute
+    FormID for its own records, and that must still win over the
+    sentinel shortcut."""
+    ps, patch = injected_patch
+    norm = patch.normalize_form_id(_self_ref(patch))
+    assert norm.value == ps.absolute_form_id("Patch.esp", 0x000808).value
+    assert (norm.value >> 24) != patch._LOCAL_SENTINEL

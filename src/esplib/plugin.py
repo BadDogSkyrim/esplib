@@ -495,7 +495,9 @@ class Plugin:
             # The sentinel will be resolved at save time.
             return AbsoluteFormID(form_id.value)
 
-        if file_idx < len(masters):
+        is_self_ref = file_idx >= len(masters)
+
+        if not is_self_ref:
             master_name = masters[file_idx]
         elif self.file_path:
             master_name = self.file_path.name
@@ -508,6 +510,25 @@ class Plugin:
         abs_fid = self.plugin_set.absolute_form_id(
             master_name, form_id.object_index)
         if abs_fid is None:
+            if is_self_ref:
+                # One of OUR OWN records, in a plugin the load order
+                # doesn't list — a patch being built before it is
+                # injected into the PluginSet, most commonly. The self
+                # index is meaningless outside this file, so hand back
+                # the local sentinel: it is what the write path already
+                # knows how to stamp with the real index at save time.
+                #
+                # Returning the raw value here silently corrupted
+                # references. After a save stamps a local record's
+                # sentinel with the real self index, that index is a
+                # MASTER-LIST position — but the raw value leaks out of
+                # here as though it were already load-order-indexed, so
+                # denormalize reads it as a load-order slot and resolves
+                # it to whatever unrelated plugin sits there. A patch
+                # with 7 masters had its own subrace 0x07000806 come back
+                # out as CellanRace.esp's 0x04000806.
+                return AbsoluteFormID(
+                    (self._LOCAL_SENTINEL << 24) | form_id.object_index)
             import logging
             logging.getLogger(__name__).error(
                 "Plugin %s references master %r which is not in the "
