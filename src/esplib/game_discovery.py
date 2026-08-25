@@ -320,7 +320,7 @@ def find_game_file(name: str, game_id: str = 'tes5') -> Optional[Path]:
 
 # Additional paths to search for string tables extracted from BSAs
 STRING_TABLE_SEARCH_PATHS = [
-    Path(r"C:\Modding\SkyrimSEAssets\00 Vanilla Assets\strings"),
+    Path(r"C:\Modding\SkyrimSE\00 Vanilla Assets\strings"),
 ]
 
 
