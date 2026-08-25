@@ -7,7 +7,8 @@ import threading
 from pathlib import Path
 from typing import List, Optional, Union, Dict, Iterator, Any
 from .record import Record, SubRecord, GroupRecord
-from .utils import FormID, BaseFormID, AbsoluteFormID, BinaryReader, BinaryWriter
+from .utils import (FormID, BaseFormID, AbsoluteFormID, BinaryReader,
+                    BinaryWriter, is_readable_file)
 from .exceptions import PluginError, ParseError, ValidationError
 
 
@@ -160,7 +161,9 @@ class Plugin:
         self._editor_id_index: Dict[str, Record] = {}
         self._signature_index: Dict[str, List[Record]] = {}
 
-        if file_path and Path(file_path).exists():
+        # is_readable_file, not exists(): under MO2's VFS a mod-supplied
+        # plugin opens fine but stats as absent. See esplib.utils.
+        if file_path and is_readable_file(file_path):
             self._load()
 
     @classmethod
@@ -186,7 +189,7 @@ class Plugin:
         if file_path:
             self.file_path = Path(file_path)
 
-        if not self.file_path or not self.file_path.exists():
+        if not self.file_path or not is_readable_file(self.file_path):
             raise PluginError(f"Plugin file not found: {self.file_path}")
 
         with open(self.file_path, 'rb') as f:

@@ -63,9 +63,17 @@ class BsaReader:
         self.close()
 
     def open(self) -> None:
-        if not self.path.exists():
-            raise BsaError(f"Archive not found: {self.path}")
-        self._file = open(self.path, 'rb')
+        # Just open it. The pre-flight exists() check this replaced was
+        # not only redundant (the open below reports a missing file
+        # perfectly well) but wrong under Mod Organizer's virtual
+        # filesystem, where a mod-supplied archive opens fine while
+        # stat reports it absent — so every modded BSA was rejected
+        # with "Archive not found" while sitting right there in the
+        # directory listing we had just enumerated it from.
+        try:
+            self._file = open(self.path, 'rb')
+        except OSError as exc:
+            raise BsaError(f"Archive not found: {self.path}: {exc}") from exc
         self._read_index()
 
     def close(self) -> None:

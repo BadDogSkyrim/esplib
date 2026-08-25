@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import List, Optional, Union
 from .game_discovery import find_game, GameInstall
+from .utils import is_readable_file
 
 
 class LoadOrder:
@@ -107,8 +108,11 @@ class LoadOrder:
                 name = line.strip()
                 if not name:
                     continue
-                # Only include CC plugins that exist on disk
-                if data_dir and not (data_dir / name).exists():
+                # Only include CC plugins we can actually read. Not
+                # exists() — a modlist that ships Creation Club content
+                # as an MO2 mod would have every one of them dropped
+                # here. See esplib.utils.is_readable_file.
+                if data_dir and not is_readable_file(data_dir / name):
                     continue
                 if name.lower() not in [p.lower() for p in plugins]:
                     plugins.append(name)
@@ -136,11 +140,26 @@ class LoadOrder:
         return plugins
 
     def plugin_path(self, name: str) -> Optional[Path]:
-        """Get the full path to a plugin file (data_dir first, then fallback)."""
+        """Get the full path to a plugin file (data_dir first, then fallback).
+
+        Existence is decided by opening the file, not by ``exists()``.
+        Under Mod Organizer's virtual filesystem those two disagree: a
+        plugin supplied by a mod is visible to directory enumeration and
+        opens perfectly well, while ``stat`` — which is what ``exists()``
+        and ``is_file()`` call — reports it absent. usvfs detours a fixed
+        set of file APIs, and the one CPython uses for stat isn't among
+        them, so the merged view is invisible to exactly that question.
+
+        The practical result was that every mod in an MO2 load order
+        looked missing to us while cmd.exe, xEdit and the game all saw
+        them. Opening is the honest test anyway: the caller's next move
+        is to read the file, so a path that opens is the only kind worth
+        returning.
+        """
         for root in (self.data_dir, self.fallback_dir):
             if root:
                 p = root / name
-                if p.exists():
+                if is_readable_file(p):
                     return p
         return None
 

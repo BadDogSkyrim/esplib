@@ -262,3 +262,88 @@ def decompress_zlib(data: bytes) -> bytes:
 
 def compress_zlib(data: bytes, level: int = 6) -> bytes:
     return zlib.compress(data, level)
+
+
+def is_readable_file(path) -> bool:
+    """True if `path` can be opened for reading.
+
+    Use this instead of ``Path.exists()`` / ``Path.is_file()`` anywhere
+    the answer decides whether we'll go on to read a game file.
+
+    Under Mod Organizer's virtual filesystem the two disagree. usvfs
+    detours a fixed set of Windows file APIs; directory enumeration and
+    opening are covered, but the call CPython uses for ``stat`` is not.
+    So a plugin supplied by an MO2 mod enumerates fine and opens fine,
+    while ``exists()`` reports it missing — which made every mod in an
+    MO2 load order invisible to us even though cmd.exe, xEdit and the
+    game all saw them.
+
+    Opening is also the more honest question: the caller is about to
+    read the file, and a path it can't open is no use whatever stat says.
+    """
+    try:
+        with open(path, 'rb'):
+            return True
+    except OSError:
+        return False
+
+
+def ensure_dir(path) -> None:
+    """Create `path` and any missing parents. "Already exists" is success.
+
+    `Path.mkdir(parents=True, exist_ok=True)` and `os.makedirs(...,
+    exist_ok=True)` both swallow the EEXIST only if a follow-up
+    `isdir()` agrees the directory is there — and that is a stat call:
+
+        try:
+            mkdir(name, mode)
+        except OSError:
+            if not exist_ok or not path.isdir(name):
+                raise
+
+    Under Mod Organizer's virtual filesystem those two disagree. A
+    directory supplied by a mod makes the mkdir fail with EEXIST while
+    stat reports it absent, so exist_ok re-raises — and it does so
+    precisely where the directory already existing is the normal case.
+    That turned every NPC whose facegen folder a mod already provides
+    into "Cannot create a file when that file already exists".
+
+    Ancestors are created top-down and their errors ignored: only the
+    leaf's failure is worth reporting, and reporting it is the caller's
+    business.
+    """
+    import os
+    from pathlib import Path as _Path
+
+    path = _Path(path)
+    for ancestor in reversed(path.parents):
+        if ancestor == ancestor.parent:
+            continue                    # drive root / anchor
+        try:
+            os.mkdir(ancestor)
+        except OSError:
+            pass                        # exists, or the leaf will explain
+    try:
+        os.mkdir(path)
+    except FileExistsError:
+        pass
+
+
+def is_listable_dir(path) -> bool:
+    """True if `path` can be enumerated as a directory.
+
+    The directory counterpart to :func:`is_readable_file`, and for the
+    same reason: under Mod Organizer's virtual filesystem a directory
+    that exists only inside a mod enumerates perfectly well while
+    ``is_dir()`` — a stat call — denies it.
+
+    Enumeration is also the operation callers actually want. Anything
+    that asks "is this a directory?" is about to list it.
+    """
+    import os
+
+    try:
+        with os.scandir(path):
+            return True
+    except OSError:
+        return False
