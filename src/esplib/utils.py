@@ -347,3 +347,24 @@ def is_listable_dir(path) -> bool:
             return True
     except OSError:
         return False
+
+
+def file_size(path) -> Optional[int]:
+    """Size of `path` in bytes, or None if it can't be determined.
+
+    For log lines and diagnostics. Never raises, and never lets a
+    question about a file's size decide whether real work succeeded.
+
+    Both matter: `os.path.getsize()` is a stat call, so under Mod
+    Organizer's virtual filesystem it fails for a file that was just
+    written successfully. A `log.debug("... %d bytes", getsize(p))`
+    evaluates its arguments whether or not debug is enabled, so that
+    failure propagated out of a disabled log statement and discarded
+    4685 completed facegen bakes.
+    """
+    import os
+
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None

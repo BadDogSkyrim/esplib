@@ -15,7 +15,7 @@ import os
 
 import pytest
 
-from esplib.utils import ensure_dir, is_readable_file
+from esplib.utils import ensure_dir, file_size, is_readable_file
 
 
 @pytest.fixture
@@ -93,3 +93,30 @@ class TestEnsureDir:
         blocker.write_bytes(b"")
         with pytest.raises(OSError):
             ensure_dir(blocker / "child")
+
+
+class TestFileSize:
+    """Sizing a file is a diagnostic, never a gate.
+
+    `log.debug("... %d bytes", os.path.getsize(p))` evaluates getsize
+    whether or not debug is enabled. Under MO2 that stat fails for a
+    file just written successfully, so a *disabled* log statement
+    raised WinError 3 and discarded 4685 completed facegen bakes.
+    """
+
+    def test_returns_a_size(self, tmp_path):
+        target = tmp_path / "baked.nif"
+        target.write_bytes(b"x" * 1234)
+        assert file_size(target) == 1234
+
+    def test_none_when_stat_is_blind(self, tmp_path, blind_stat):
+        target = tmp_path / "FaceGeom" / "baked.nif"
+        target.parent.mkdir()
+        target.write_bytes(b"x" * 10)
+        blind_stat("FaceGeom")
+        assert file_size(target) is None, "must not raise"
+
+    def test_none_for_a_missing_directory(self, tmp_path):
+        """WinError 3 (ERROR_PATH_NOT_FOUND), the shape seen in the
+        wild — distinct from a missing file's WinError 2."""
+        assert file_size(tmp_path / "no" / "such" / "dir" / "x.nif") is None
