@@ -1,5 +1,6 @@
 """PluginSet -- loads multiple plugins with master chains and override resolution."""
 
+import logging
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 from .plugin import Plugin
@@ -7,6 +8,9 @@ from .record import Record
 from .utils import FormID, BaseFormID, AbsoluteFormID
 from .load_order import LoadOrder
 from .exceptions import PluginError
+
+
+log = logging.getLogger(__name__)
 
 
 class OverrideChain:
@@ -142,6 +146,14 @@ class PluginSet:
 
         path = self._resolve_plugin_path(name)
         if path is None:
+            # Not a hard error — a stale load-order entry is normal —
+            # but say which directories were searched. Callers that
+            # care report the tally; this is what makes the tally
+            # actionable when the file is somewhere else entirely.
+            searched = [str(d) for d in (self.load_order.data_dir,
+                                         self.load_order.fallback_dir) if d]
+            log.debug("Plugin file not found: %s (searched: %s)",
+                      name, "; ".join(searched) or "<no data dir set>")
             self._plugins[name] = None
             return None
 
@@ -156,7 +168,16 @@ class PluginSet:
             # plugin's Light flag (read from its header) feeds the game index.
             self.invalidate()
             return plugin
-        except Exception:
+        except Exception as exc:
+            # A plugin that's present but unreadable is a genuinely
+            # different problem from one that isn't there, and used to
+            # be indistinguishable: both ended as a silent None, so a
+            # parser bug on one file read to the caller as "missing".
+            # Warn — a file we found and couldn't parse is never
+            # routine — and keep the traceback for --debug.
+            log.warning("Failed to load plugin %s: %s: %s",
+                        path, type(exc).__name__, exc)
+            log.debug("Traceback for %s", path, exc_info=True)
             self._plugins[name] = None
             return None
 
