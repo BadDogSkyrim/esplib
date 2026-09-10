@@ -90,11 +90,75 @@ Two operations need to find FormIDs within subrecord data:
    schema-based discovery, same fallback.
 
 Both share the same pattern: walk schema members, check for EspFormID
-at each position. Neither handles FormIDs embedded in:
-- VMAD (Papyrus script data) — complex binary format
-- MO2S/MO3S/MO5S (Alternate Textures) — FormIDs inside variable-
-  length struct arrays
-- Other opaque binary blobs
+at each position.
+
+That walk can only see FormIDs the schema declares as such. Some
+subrecords are declared as opaque byte arrays because their internals
+are variable-length or a union whose shape depends on the data itself,
+and those need a dedicated parser alongside the schema walk:
+
+- **VMAD** (Papyrus script data) — `_remap_vmad` decodes the script
+  properties and remaps each embedded Form.
+- **MO2S/MO3S/MO4S/MO5S** (Alternate Textures) — `_remap_alternate_textures`
+  walks the variable-length struct array.
+Anything else opaque remains a gap. The failure is silent — the bytes
+copy verbatim, keeping the source's master index, which is then
+reinterpreted against the destination's master list — so a new gap
+shows up as a valid-looking reference to the wrong record rather than
+as an error.
+
+### Data-dependent fields (`EspUnion`)
+
+CTDA (Conditions) is *not* in the list above, because it isn't opaque —
+it's described by a schema like anything else. It is worth explaining,
+because it is the case that made unions load-bearing.
+
+A CTDA is a fixed 32 bytes, but four of its slots change type according
+to another field in the same block:
+
+| Offset | Field | Is a FormID when |
+|---|---|---|
+| 4 | Comparison Value | Type byte has `0x04` ("use global") → GLOB |
+| 12 | Parameter #1 | the Function's declared ParamType1 is a form |
+| 16 | Parameter #2 | the Function's declared ParamType2 is a form |
+| 24 | Reference | Run On == 2 ("Reference") |
+
+`common.CONDITION` declares these as `EspUnion` members and both games
+share it — the layout is identical, and the deciders pick the
+game-specific function table from `ctx.game`. That distinction is real,
+not defensive: Skyrim's `GetActorValue` takes an enum integer while
+Fallout 4's `GetValue` takes an AVIF reference.
+
+Three pieces of machinery make this work:
+
+- **`EspContext.fields`** — the sibling fields of the struct being read
+  or written. `EspStruct` fills it in as members parse, so a decider
+  sees every field before its own; all of CTDA's deciders depend on
+  strictly earlier fields, so one forward pass suffices. `for_struct()`
+  scopes it per struct, so a nested struct cannot clobber its parent's.
+- **`EspUnion.byte_size`** — the size when every branch agrees. The
+  static offset walk needs it to step over a union; without it the walk
+  stops at the first one and misses every field after it.
+- **`EspUnion.to_bytes` re-runs the decider** rather than guessing from
+  the value's Python type. On write every sibling is present, so it is
+  the same decision made on the same inputs. This matters because the
+  branches are often indistinguishable by value: a parameter holding
+  `5` is either the integer 5 or FormID `0x00000005`. A union that is
+  *not* inside a struct (FULL/DESC/SHRT/NAM1, which branch on subrecord
+  size) has no siblings and keeps the older try-each-member path.
+
+Changing a field a union branches on changes what its value must be. If
+you set `function` to a non-form function while a parameter still holds
+a FormID, `to_bytes` raises rather than writing something wrong.
+
+The condition-function table is generated from xEdit into
+`defs/condition_functions.py`. esplib never reads xEdit at runtime —
+that file is imported like any other module, exactly as `defs/tes5.py`
+and `defs/fo4.py` (also transcribed from xEdit) are. Refresh it with
+`devtools/gen_condition_functions.py <xEdit Core dir>`. An unknown
+function — a script-extender addition, or a game with no table —
+resolves to the plain-integer branch, preserving the bytes rather than
+guessing.
 
 ## The Problem
 

@@ -59,9 +59,10 @@ MODC = _model_color('MODC')
 MODS = _model_swap('MODS')
 MODF = _model_flags('MODF')
 
-# Conditions block — CTDA is a fixed struct in FO4 but we don't decode it;
-# raw bytes round-trip fine and the furrifier never edits conditions.
-CTDA = EspSubRecord.new('CTDA', 'Condition', EspByteArray.new('data'))
+# Conditions — the same 32-byte layout as Skyrim, shared from common.
+# Only the condition-function table differs between the two games, and
+# the union deciders pick the right one from ctx.game.
+CTDA = common.CTDA
 
 # Object bounds (FO4 OBND is the same 6×int16 as Skyrim).
 OBND = common.OBND

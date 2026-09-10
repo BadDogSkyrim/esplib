@@ -421,6 +421,7 @@ class Record:
                         flags=int(self.flags),
                         form_version=self.version,
                         record_signature=self.signature,
+                        game=self.game_id,
                         extra={'editor_id': self.editor_id or ''},
                     )
                     value = member.from_subrecord(subrecord, ctx)
@@ -450,6 +451,7 @@ class Record:
                     flags=int(self.flags),
                     form_version=self.version,
                     record_signature=self.signature,
+                    game=self.game_id,
                     extra={'editor_id': self.editor_id or ''},
                 )
                 raw = member.to_subrecord_data(value, ctx=ctx)
@@ -581,6 +583,18 @@ class Record:
     def clear_subrecords(self) -> None:
         self.subrecords.clear()
         self.modified = True
+
+    @property
+    def game_id(self) -> str:
+        """The game this record's schemas came from, or '' if unbound.
+
+        Union deciders need it: which CTDA parameters hold FormIDs is
+        game-specific (Skyrim's GetActorValue takes an enum, Fallout 4's
+        GetValue takes an AVIF reference).
+        """
+        plugin = self.plugin
+        registry = getattr(plugin, '_game_registry', None) if plugin else None
+        return registry.game_id if registry is not None else ''
 
     def bind_schema(self, schema) -> None:
         """Bind a schema definition to this record.

@@ -265,8 +265,7 @@ ALCH = EspRecord.new('ALCH', 'Ingestible', [
             EspInteger.new('area', IntType.U32),
             EspInteger.new('duration', IntType.U32),
         ])),
-        EspSubRecord.new('CTDA', 'Condition',
-                         EspByteArray.new('data')),
+        common.CTDA,
     ]),
 ])
 
@@ -404,8 +403,7 @@ COBJ = EspRecord.new('COBJ', 'Constructible Object', [
     ])),
     EspSubRecord.new('CITC', 'Condition Count',
                      EspInteger.new('count', IntType.U32)),
-    EspSubRecord.new('CTDA', 'Condition',
-                     EspByteArray.new('data')),
+    common.CTDA,
     EspSubRecord.new('CNAM', 'Created Object',
                      EspFormID.new('created_object')),
     EspSubRecord.new('BNAM', 'Workbench Keyword',
@@ -483,8 +481,7 @@ FACT = EspRecord.new('FACT', 'Faction', [
     ])),
     EspSubRecord.new('CITC', 'Condition Count',
                      EspInteger.new('count', IntType.U32)),
-    EspSubRecord.new('CTDA', 'Condition',
-                     EspByteArray.new('data')),
+    common.CTDA,
 ])
 
 # ===== Phase A: Additional definitions for Furrifier =====
@@ -626,10 +623,8 @@ INFO = EspRecord.new('INFO', 'Dialog Response', [
                      EspInteger.new('favor_level', IntType.U8)),
     _INFO_RESPONSE,
     # Trailing fields after the response group(s). CTDA blocks
-    # (conditions) interleave; we leave them as ByteArray since
-    # CTDA's internal structure is its own can of worms.
-    EspSubRecord.new('CTDA', 'Condition',
-                     EspByteArray.new('condition')),
+    # (conditions) interleave with them.
+    common.CTDA,
     EspSubRecord.new('CIS1', 'Condition String 1',
                      EspString.new('cis1', 'zstring')),
     EspSubRecord.new('CIS2', 'Condition String 2',
@@ -1010,7 +1005,7 @@ QUST = EspRecord.new('QUST', 'Quest', [
                      EspString.new('filter', 'zstring')),
     # Quest Dialogue/Story Manager Conditions (before NEXT marker)
     EspGroup.new('Quest Conditions', [
-        EspSubRecord.new('CTDA', 'Condition', EspByteArray.new('data')),
+        common.CTDA,
         EspSubRecord.new('CIS2', 'Condition String', EspString.new('str', 'zstring')),
     ]),
     EspSubRecord.new('NEXT', 'Marker', EspByteArray.new('data')),
@@ -1021,7 +1016,7 @@ QUST = EspRecord.new('QUST', 'Quest', [
         EspSubRecord.new('CNAM', 'Log Entry', EspByteArray.new('data')),
         EspSubRecord.new('CITC', 'Condition Count',
                          EspInteger.new('count', IntType.U32)),
-        EspSubRecord.new('CTDA', 'Condition', EspByteArray.new('data')),
+        common.CTDA,
         EspSubRecord.new('CIS2', 'Condition String', EspString.new('str', 'zstring')),
         EspSubRecord.new('NAM0', 'Stage Index Unused', EspByteArray.new('data')),
     ]),
@@ -1035,7 +1030,7 @@ QUST = EspRecord.new('QUST', 'Quest', [
             EspSubRecord.new('QSTA', 'Target', EspByteArray.new('data')),
             EspSubRecord.new('CITC', 'Condition Count',
                              EspInteger.new('count', IntType.U32)),
-            EspSubRecord.new('CTDA', 'Condition', EspByteArray.new('data')),
+            common.CTDA,
             EspSubRecord.new('CIS2', 'Condition String', EspString.new('str', 'zstring')),
         ]),
     ]),
@@ -1101,7 +1096,7 @@ QUST = EspRecord.new('QUST', 'Quest', [
                          EspFormID.new('voice', ['VTYP', 'FLST'])),
         EspSubRecord.new('CITC', 'Condition Count',
                          EspInteger.new('count', IntType.U32)),
-        EspSubRecord.new('CTDA', 'Condition', EspByteArray.new('data')),
+        common.CTDA,
         EspSubRecord.new('CIS2', 'Condition String', EspString.new('str', 'zstring')),
         EspSubRecord.new('ALED', 'Alias End',
                          EspByteArray.new('data')),
@@ -1124,7 +1119,7 @@ QUST = EspRecord.new('QUST', 'Quest', [
                          EspFormID.new('name', [])),
         EspSubRecord.new('CITC', 'Condition Count',
                          EspInteger.new('count', IntType.U32)),
-        EspSubRecord.new('CTDA', 'Condition', EspByteArray.new('data')),
+        common.CTDA,
         EspSubRecord.new('CIS2', 'Condition String', EspString.new('str', 'zstring')),
         EspSubRecord.new('ALED', 'Alias End',
                          EspByteArray.new('data')),

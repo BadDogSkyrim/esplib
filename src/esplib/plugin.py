@@ -806,7 +806,8 @@ class Plugin:
 
                 elif isinstance(vdef, EspStruct):
                     self._remap_struct_formids(
-                        sr, vdef, source, _struct, EspFormID, remap_fn)
+                        sr, vdef, source, _struct, EspFormID, remap_fn,
+                        record)
 
                 elif isinstance(vdef, EspAlternateTextures):
                     self._remap_alternate_textures(sr, source, _struct, remap_fn)
@@ -821,16 +822,57 @@ class Plugin:
                 if sr.signature in ('MO2S', 'MO3S', 'MO4S', 'MO5S'):
                     self._remap_alternate_textures(sr, source, _struct, remap_fn)
 
+                # Conditions without schema. Records that carry them are
+                # not all defined (MGEF is not), and a condition's
+                # FormIDs need remapping just the same — so apply the
+                # shared definition directly rather than skipping.
+                if sr.signature == 'CTDA':
+                    from .defs.common import CONDITION
+                    self._remap_struct_formids(
+                        sr, CONDITION, source, _struct, EspFormID,
+                        remap_fn, record)
+
         # VMAD: parse, remap embedded FormIDs, rewrite
         self._remap_vmad(record, source, remap_fn)
 
 
     def _remap_struct_formids(self, sr, struct_def, source, _struct,
-                              EspFormID, remap_fn=None) -> None:
-        """Walk struct members and remap any FormID fields."""
+                              EspFormID, remap_fn=None, record=None) -> None:
+        """Walk struct members and remap any FormID fields.
+
+        A member may be an EspUnion, in which case whether it holds a
+        FormID depends on the subrecord's own contents (CTDA's parameters
+        are the case that matters). Resolving one needs the parsed
+        sibling fields, so the struct is parsed first — but only when it
+        actually contains a union, since most do not.
+        """
+        from .defs.types import EspUnion
+        from .defs.context import EspContext
+
+        ctx = None
+        if any(isinstance(f, EspUnion) for f in struct_def.members):
+            game_id = self._walk_game_id(source, record)
+            try:
+                parsed = struct_def.from_bytes(
+                    BinaryReader(bytes(sr.data)),
+                    EspContext(game=game_id), available=sr.size)
+            except Exception as exc:
+                # Malformed or truncated data: leave it verbatim rather
+                # than remapping slots we could not identify.
+                _log.debug(
+                    f"could not parse {sr.signature} to resolve its unions "
+                    f"({exc}); leaving its FormIDs unremapped")
+                return
+            ctx = EspContext(game=game_id).for_struct(parsed)
+
         offset = 0
         for field in struct_def.members:
-            if isinstance(field, EspFormID):
+            resolved = field
+            if isinstance(field, EspUnion):
+                if ctx is None:
+                    break
+                resolved = field.resolve(ctx)
+            if isinstance(resolved, EspFormID):
                 self._remap_at(sr, offset, source, _struct, remap_fn)
             size = getattr(field, 'byte_size', None)
             if size is None:
@@ -838,6 +880,19 @@ class Plugin:
             if size is None:
                 break  # variable-size field, stop
             offset += size
+
+    def _walk_game_id(self, source: Optional['Plugin'], record) -> str:
+        """Game id for schema decisions during a copy or permute.
+
+        Prefer this plugin's own registry, then the source's, then the
+        record's. A union decider that gets '' falls back to leaving the
+        bytes alone.
+        """
+        for owner in (self, source):
+            registry = getattr(owner, '_game_registry', None)
+            if registry is not None:
+                return registry.game_id
+        return getattr(record, 'game_id', '') if record is not None else ''
 
 
     def _remap_at(self, sr, offset: int, source: Optional['Plugin'],

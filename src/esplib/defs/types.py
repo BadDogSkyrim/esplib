@@ -569,6 +569,10 @@ class EspStruct:
     def from_bytes(self, reader: BinaryReader, ctx: EspContext = None,
                    available: int = None) -> Dict[str, Any]:
         result = {}
+        # Scope a child context to this struct's fields. `result` is passed
+        # by reference and filled in as we go, so a union member's decider
+        # can read any field parsed before it.
+        child = (ctx or EspContext()).for_struct(result)
         start = reader.tell()
         for i, member in enumerate(self.members):
             # For the last member, pass remaining available bytes
@@ -577,18 +581,24 @@ class EspStruct:
                 if hasattr(member, 'from_bytes'):
                     try:
                         result[member.name] = member.from_bytes(
-                            reader, ctx, available=remaining)
+                            reader, child, available=remaining)
                     except TypeError:
-                        result[member.name] = member.from_bytes(reader, ctx)
+                        result[member.name] = member.from_bytes(reader, child)
             else:
-                result[member.name] = member.from_bytes(reader, ctx)
+                result[member.name] = member.from_bytes(reader, child)
         return result
 
-    def to_bytes(self, value: Dict[str, Any]) -> bytes:
+    def to_bytes(self, value: Dict[str, Any],
+                 ctx: EspContext = None) -> bytes:
         writer = BinaryWriter()
+        # Every field is available up front when writing, so a union
+        # member resolves against the same sibling values it was read
+        # with rather than being guessed at from the Python type.
+        child = (ctx or EspContext()).for_struct(value)
         for member in self.members:
             if member.name in value:
-                writer.write_bytes(member.to_bytes(value[member.name]))
+                writer.write_bytes(
+                    _member_to_bytes(member, value[member.name], child))
             else:
                 # Zero-fill missing fields so the struct is full-size
                 size = getattr(member, 'byte_size', None)
@@ -681,26 +691,49 @@ class EspUnion:
             members: List[ValueDef]) -> EspUnion:
         return cls(name=name, decider=decider, members=members)
 
-    def from_bytes(self, reader: BinaryReader, ctx: EspContext = None,
-                   available: int = None) -> Any:
+    def resolve(self, ctx: EspContext = None):
+        """Run the decider and return the active member definition."""
         index = self.decider(ctx or EspContext())
         if index < 0 or index >= len(self.members):
             raise ParseError(
-                f"Union decider returned index {index}, "
+                f"Union '{self.name}': decider returned index {index}, "
                 f"but only {len(self.members)} members defined")
-        member = self.members[index]
+        return self.members[index]
+
+    def from_bytes(self, reader: BinaryReader, ctx: EspContext = None,
+                   available: int = None) -> Any:
+        member = self.resolve(ctx)
         try:
             return member.from_bytes(reader, ctx, available=available)
         except TypeError:
             return member.from_bytes(reader, ctx)
 
-    def to_bytes(self, value: Any) -> bytes:
-        # Caller must know which member was active and serialize accordingly.
-        # For simple cases, delegate to the value's type.
-        # For round-trip, the original bytes are preserved.
+    def to_bytes(self, value: Any, ctx: EspContext = None) -> bytes:
         if isinstance(value, bytes):
             return value
-        # Try each member until one succeeds
+
+        if ctx is not None and ctx.fields:
+            # Inside a struct: re-run the same decider that chose the
+            # member when reading. Its inputs are sibling fields, all of
+            # which are present when writing, so this is a decision
+            # rather than a guess -- which matters where the branches are
+            # indistinguishable by Python type (a CTDA parameter holding
+            # 5 is either the integer 5 or FormID 0x00000005).
+            member = self.resolve(ctx)
+            try:
+                return _member_to_bytes(member, value, ctx)
+            except (struct.error, TypeError) as exc:
+                raise TypeError(
+                    f"Union '{self.name}': the fields alongside it select "
+                    f"'{member.name}', which cannot hold "
+                    f"{value!r}. Changing the field a union branches on "
+                    f"changes what its value must be."
+                ) from exc
+
+        # Not inside a struct, so there are no sibling fields to decide
+        # from. These unions (FULL/DESC/SHRT/NAM1) branch on subrecord
+        # size and are unambiguous by value type, so fall back to trying
+        # each member.
         for member in self.members:
             if hasattr(member, 'to_bytes'):
                 try:
@@ -710,6 +743,25 @@ class EspUnion:
         raise TypeError(
             f"Union '{self.name}': cannot serialize {type(value).__name__}")
 
+    @property
+    def byte_size(self) -> Optional[int]:
+        """Size in bytes when every branch agrees, else None.
+
+        The static offset walk in `_remap_subrecord_formids` needs this
+        to step over a union and keep going; without it the walk stops
+        at the first union and misses every field after it. All of
+        CTDA's unions are 4 bytes whichever branch is taken.
+        """
+        sizes = set()
+        for member in self.members:
+            size = getattr(member, 'byte_size', None)
+            if size is None:
+                size = getattr(member, 'size', None)
+            if size is None:
+                return None
+            sizes.add(size)
+        return sizes.pop() if len(sizes) == 1 else None
+
     def to_dict(self) -> dict:
         return {
             'type': 'union',
@@ -718,6 +770,19 @@ class EspUnion:
             # decider is a callable, can't serialize -- note it
             'decider': '<callable>',
         }
+
+
+def _member_to_bytes(member, value: Any, ctx: EspContext) -> bytes:
+    """Serialize one struct member, giving context to the types that use it.
+
+    Only EspStruct and EspUnion consult the context; the leaf types take
+    a value alone. Dispatching on type keeps a TypeError raised *inside*
+    a member's own serialization from being mistaken for "this member
+    doesn't accept a ctx argument".
+    """
+    if isinstance(member, (EspStruct, EspUnion)):
+        return member.to_bytes(value, ctx)
+    return member.to_bytes(value)
 
 
 # ---------------------------------------------------------------------------
@@ -756,11 +821,15 @@ class EspSubRecord:
             return self.value_def.from_bytes(reader, ctx)
 
     def to_subrecord_data(self, value: Any, ctx: EspContext = None) -> bytes:
-        """Serialize a value back to raw subrecord data bytes."""
-        try:
-            return self.value_def.to_bytes(value, ctx=ctx)
-        except TypeError:
-            return self.value_def.to_bytes(value)
+        """Serialize a value back to raw subrecord data bytes.
+
+        Dispatches on type rather than catching TypeError: a union that
+        rejects a value raises TypeError, and retrying without the
+        context would drop the very information the union needs to
+        decide — turning a clear error into wrong bytes.
+        """
+        return _member_to_bytes(self.value_def, value,
+                                ctx if ctx is not None else EspContext())
 
     def to_dict(self) -> dict:
         return {

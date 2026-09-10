@@ -89,6 +89,83 @@ ETYP = EspSubRecord.new('ETYP', 'Equipment Type',
 EITM = EspSubRecord.new('EITM', 'Enchantment',
                          EspFormID.new('enchantment', ['ENCH']))
 
+# Condition -- a fixed 32-byte block in which four slots change type
+# depending on other fields of the same block. The layout is identical in
+# Skyrim and Fallout 4; only the condition-function table differs, and
+# the deciders pick the right one from ctx.game.
+#
+#   offset  field             varies with
+#        4  Comparison Value  Type & 0x04 ("use global") -> GLOB ref
+#       12  Parameter #1      the Function's declared parameter type
+#       16  Parameter #2      the Function's declared parameter type
+#       24  Reference         Run On == 2 ("Reference") -> REFR-ish ref
+#
+# Getting these wrong is silent either way: remapping a slot that holds
+# an actor-value index corrupts the condition, and failing to remap one
+# that holds a FormID retargets it at whatever the destination plugin's
+# master list has at that index.
+_CTDA_USE_GLOBAL = 0x04
+_CTDA_RUN_ON_REFERENCE = 2
+
+
+def _condition_parameter_decider(which: int):
+    """Decide whether Parameter #1 (which=1) or #2 (which=2) is a form.
+
+    An unknown function -- a script-extender addition, or a game with no
+    table -- resolves to the plain-integer branch. That preserves the
+    bytes verbatim, which is the safe answer: guessing "FormID" would
+    rewrite an integer parameter.
+    """
+    def decide(ctx: EspContext) -> int:
+        from .condition_functions import get_condition_function
+        entry = get_condition_function(ctx.game, ctx.fields.get('function', -1))
+        if entry is None:
+            return 0
+        return 1 if entry[which] else 0
+    return decide
+
+
+CONDITION = EspStruct.new('condition', [
+    EspInteger.new('type', IntType.U8, formatter=None),
+    EspByteArray.new('unused1', 3),
+    EspUnion.new(
+        'comparison',
+        decider=lambda ctx: (
+            1 if ctx.fields.get('type', 0) & _CTDA_USE_GLOBAL else 0),
+        members=[
+            EspFloat.new('comparison_value'),
+            EspFormID.new('comparison_global', ['GLOB']),
+        ]),
+    EspInteger.new('function', IntType.U16),
+    EspByteArray.new('unused2', 2),
+    EspUnion.new(
+        'param1',
+        decider=_condition_parameter_decider(1),
+        members=[
+            EspInteger.new('param1', IntType.S32),
+            EspFormID.new('param1'),
+        ]),
+    EspUnion.new(
+        'param2',
+        decider=_condition_parameter_decider(2),
+        members=[
+            EspInteger.new('param2', IntType.S32),
+            EspFormID.new('param2'),
+        ]),
+    EspInteger.new('run_on', IntType.U32),
+    EspUnion.new(
+        'reference',
+        decider=lambda ctx: (
+            1 if ctx.fields.get('run_on', 0) == _CTDA_RUN_ON_REFERENCE else 0),
+        members=[
+            EspInteger.new('reference', IntType.U32),
+            EspFormID.new('reference'),
+        ]),
+    EspInteger.new('param3', IntType.S32),
+])
+
+CTDA = EspSubRecord.new('CTDA', 'Condition', CONDITION)
+
 # VMAD -- Virtual Machine Adapter (script data)
 # This is extremely complex internally; treat as raw bytes for now.
 VMAD = EspSubRecord.new('VMAD', 'Script Data',
