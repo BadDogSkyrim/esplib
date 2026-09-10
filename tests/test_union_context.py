@@ -152,3 +152,30 @@ class TestExistingUnionsUnaffected:
     def test_inline_full_serializes_without_sibling_context(self):
         from esplib.defs.common import FULL
         assert FULL.to_subrecord_data('Iron Sword') == b'Iron Sword\x00'
+
+
+class TestMemberOffset:
+    """Offsets come from the schema so callers stop keeping their own copy."""
+
+
+    def test_condition_offsets_match_the_documented_layout(self):
+        from esplib.defs.common import CONDITION
+        assert [CONDITION.member_offset(n) for n in (
+            'type', 'comparison', 'function', 'param1',
+            'param2', 'run_on', 'reference', 'param3',
+        )] == [0, 4, 8, 12, 16, 20, 24, 28]
+
+
+    def test_unknown_member_raises(self):
+        with pytest.raises(KeyError):
+            TAGGED.member_offset('nope')
+
+
+    def test_variable_length_member_in_front_raises(self):
+        """A variable-length field means later offsets are not constants."""
+        blob = EspStruct.new('blob', [
+            EspByteArray.new('head'),           # no fixed size
+            EspInteger.new('tail', IntType.U32),
+        ])
+        with pytest.raises(ValueError, match='not at a constant offset'):
+            blob.member_offset('tail')

@@ -596,6 +596,28 @@ class Record:
         registry = getattr(plugin, '_game_registry', None) if plugin else None
         return registry.game_id if registry is not None else ''
 
+    def parse_condition(self, subrecord) -> dict:
+        """Parse one of this record's CTDA subrecords into named fields.
+
+        Conditions are reachable this way even on records with no schema
+        of their own (MGEF has none), and the record supplies the game
+        the union deciders need — which of a condition's parameters hold
+        FormIDs is game-specific.
+
+        Returns a dict keyed by field name: type, comparison, function,
+        param1, param2, run_on, reference, param3. The slots that hold a
+        reference come back as FormID; the rest as plain numbers.
+        """
+        from .defs.common import CONDITION
+        from .defs.context import EspContext
+        from .utils import BinaryReader
+
+        data = bytes(subrecord.data)
+        return CONDITION.from_bytes(
+            BinaryReader(data),
+            EspContext(game=self.game_id, record_signature=self.signature),
+            available=len(data))
+
     def bind_schema(self, schema) -> None:
         """Bind a schema definition to this record.
 

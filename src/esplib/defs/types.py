@@ -610,6 +610,32 @@ class EspStruct:
                     break  # Variable-size field, can't pad
         return writer.get_bytes()
 
+    def member_offset(self, name: str) -> int:
+        """Byte offset of a named member from the start of the struct.
+
+        Lets callers that must poke raw bytes — `write_form_id` needs an
+        offset, since it also registers the save-time fixup for local
+        FormIDs — take that offset from the schema instead of keeping
+        their own copy of the layout.
+
+        Raises KeyError if there is no such member, or ValueError if a
+        variable-length member sits in front of it, since the offset is
+        then not a constant.
+        """
+        offset = 0
+        for member in self.members:
+            if member.name == name:
+                return offset
+            size = getattr(member, 'byte_size', None)
+            if size is None:
+                size = getattr(member, 'size', None)
+            if size is None:
+                raise ValueError(
+                    f"{self.name}: '{member.name}' has no fixed size, so "
+                    f"'{name}' is not at a constant offset")
+            offset += size
+        raise KeyError(f"{self.name} has no member '{name}'")
+
     def to_dict(self) -> dict:
         return {
             'type': 'struct',
