@@ -30,6 +30,7 @@ class PluginHeader:
         self.is_esl: bool = False
         self.is_localized: bool = False
         self.override_records: List[FormID] = []
+        self.interior_cell_count: int = 0          # Starfield's INCC
         # Preserve the raw TES4 record for round-trip fidelity
         self._raw_record: Optional[Record] = None
 
@@ -109,7 +110,12 @@ class PluginHeader:
         writer.write_uint32(self.next_object_id)
         hedr.data = writer.get_bytes()
 
-        if self.author:
+        # Starfield (0.96): masters are bare MASTs, no DATA (master size) after each, and xEdit
+        # requires CNAM (author) and INCC (interior cell count) -- every CK-made Starfield
+        # plugin reads HEDR CNAM [SNAM] MAST... INCC.
+        starfield = 0.955 <= self.version < 0.965
+
+        if self.author or starfield:
             record.add_subrecord("CNAM").set_string(self.author)
 
         if self.description:
@@ -117,6 +123,8 @@ class PluginHeader:
 
         for i, master in enumerate(self.masters):
             record.add_subrecord("MAST").set_string(master)
+            if starfield:
+                continue
             size = self.master_sizes[i] if i < len(self.master_sizes) else 0
             data_rec = record.add_subrecord("DATA")
             data_rec.data = struct.pack('<Q', size)
@@ -124,6 +132,11 @@ class PluginHeader:
         if self.override_records:
             onam = record.add_subrecord("ONAM")
             onam.set_form_id_array(self.override_records)
+
+        if starfield:
+            # The count of the plugin's interior cells. esplib doesn't count them; a plugin that
+            # adds interior cells must set interior_cell_count itself.
+            record.add_subrecord("INCC").data = struct.pack('<I', self.interior_cell_count)
 
         return record
 
