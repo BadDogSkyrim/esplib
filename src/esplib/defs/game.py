@@ -44,6 +44,11 @@ class GameRegistry:
         # Skyrim LE: 0.94 exactly
         if 0.935 < header_version < 0.945:
             return cls._games.get('tes5')
+        # Starfield: 0.96. Inside Fallout 4's old range, so checked first: bound to Fallout 4's
+        # schemas, a modified Starfield record was written in Fallout 4's member order. No
+        # Starfield definitions yet, so this is None (schemaless) until 'sf1' is registered.
+        if 0.955 <= header_version < 0.965:
+            return cls._games.get('sf1')
         # Fallout 4: 0.95 and 1.0 (avoid colliding with Skyrim LE's 0.94)
         if 0.945 <= header_version < 1.01:
             return cls._games.get('fo4')
