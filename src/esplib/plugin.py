@@ -1406,8 +1406,11 @@ class Plugin:
                 issues.append(f"Duplicate FormID: {record.form_id}")
             seen_form_ids.add(record.form_id.value)
 
+        # This plugin's own records: its own file index, or the sentinel a new record carries
+        # until save() assigns that index.
+        own = {len(self.header.masters), self._LOCAL_SENTINEL}
         if self.header.is_esl:
-            esl_records = [r for r in self.records if r.form_id.file_index == 0]
+            esl_records = [r for r in self.records if r.form_id.file_index in own]
             if len(esl_records) > 2048:
                 issues.append(
                     f"ESL file has {len(esl_records)} records, maximum is 2048")
@@ -1416,7 +1419,8 @@ class Plugin:
                     issues.append(f"ESL FormID out of range: {record.form_id}")
 
         for record in self.records:
-            if record.form_id.file_index > len(self.header.masters):
+            if record.form_id.file_index not in own \
+                    and record.form_id.file_index > len(self.header.masters):
                 issues.append(
                     f"FormID references unknown master file: {record.form_id}")
 
