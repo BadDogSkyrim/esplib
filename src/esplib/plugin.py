@@ -15,6 +15,38 @@ from .exceptions import PluginError, ParseError, ValidationError
 _log = logging.getLogger(__name__)
 
 
+def is_starfield_version(version: float) -> bool:
+    """A Starfield plugin's HEDR version is 0.96."""
+    return 0.955 <= version < 0.965
+
+
+# Starfield's TES4 flags (xEdit sf1 TES4): 0x100 Small (light), 0x200 Update, 0x400 Medium.
+# Skyrim's and Fallout 4's ESL flag is 0x200, the record flag 'Light'.
+SF_FLAG_SMALL = 0x100
+SF_FLAG_MEDIUM = 0x400
+
+
+def read_tes4_flags(path) -> Optional[tuple]:
+    """(flags, HEDR version) from a plugin file's first bytes, or None if it isn't one."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(34)
+    except OSError:
+        return None
+    if len(head) < 34 or head[:4] != b'TES4' or head[24:28] != b'HEDR':
+        return None
+    return struct.unpack_from('<I', head, 8)[0], struct.unpack_from('<f', head, 30)[0]
+
+
+def master_kind_from_flags(flags: int) -> str:
+    """'small', 'medium' or 'full', from a Starfield plugin's TES4 flags."""
+    if flags & SF_FLAG_SMALL:
+        return 'small'
+    if flags & SF_FLAG_MEDIUM:
+        return 'medium'
+    return 'full'
+
+
 class PluginHeader:
     """Represents the TES4 header record of a plugin."""
 
@@ -27,7 +59,8 @@ class PluginHeader:
         self.masters: List[str] = []
         self.master_sizes: List[int] = []
         self.is_esm: bool = False
-        self.is_esl: bool = False
+        self.is_esl: bool = False                  # Starfield: the Small flag
+        self.is_medium: bool = False               # Starfield only
         self.is_localized: bool = False
         self.override_records: List[FormID] = []
         self.interior_cell_count: int = 0          # Starfield's INCC
@@ -69,7 +102,23 @@ class PluginHeader:
             elif subrecord.signature == "ONAM":
                 header.override_records = subrecord.get_form_id_array()
 
+        if is_starfield_version(header.version):
+            flags = int(record.flags)
+            header.is_esl = bool(flags & SF_FLAG_SMALL)
+            header.is_medium = bool(flags & SF_FLAG_MEDIUM)
         return header
+
+    def _write_flags(self, record: Record) -> None:
+        record.flags.Master = self.is_esm
+        record.flags.Localized = self.is_localized
+        if not is_starfield_version(self.version):
+            record.flags.Light = self.is_esl
+            return
+        # Starfield: Small and Medium are their own bits; 0x200 (FO4's Light) is Update, kept.
+        from .record import _make_flags
+        flags = int(record.flags) & ~(SF_FLAG_SMALL | SF_FLAG_MEDIUM)
+        flags |= (SF_FLAG_SMALL if self.is_esl else 0) | (SF_FLAG_MEDIUM if self.is_medium else 0)
+        record.flags = _make_flags('TES4', flags)
 
     def to_record(self) -> Record:
         """Convert header back to TES4 record.
@@ -80,11 +129,7 @@ class PluginHeader:
         """
         if self._raw_record is not None:
             record = self._raw_record
-
-            # Update flags
-            record.flags.Master = self.is_esm
-            record.flags.Light = self.is_esl
-            record.flags.Localized = self.is_localized
+            self._write_flags(record)
 
             # Update HEDR
             hedr = record.get_subrecord("HEDR")
@@ -99,9 +144,7 @@ class PluginHeader:
 
         # Build from scratch
         record = Record("TES4", FormID(0))
-        record.flags.Master = self.is_esm
-        record.flags.Light = self.is_esl
-        record.flags.Localized = self.is_localized
+        self._write_flags(record)
 
         hedr = record.add_subrecord("HEDR")
         writer = BinaryWriter()
@@ -357,8 +400,7 @@ class Plugin:
         assigned via get_next_form_id().
         """
         if form_id is not None:
-            self_index = len(self.header.masters)
-            fid = FormID((self_index << 24) | form_id)
+            fid = FormID(self.encode_form_id(None, form_id))
         else:
             fid = FormID(0)  # add_record will assign via get_next_form_id()
 
@@ -491,6 +533,138 @@ class Plugin:
         plugin.set_game(game)
         return plugin
 
+    # --- the file-index byte: what a FormID's high byte names in this file -------------------
+    #
+    # Skyrim and Fallout 4 number masters by position (an ESL master too); the plugin's own
+    # records take len(masters). Starfield numbers them by kind (measured on CK-written plugins):
+    #   full master    its number among the full masters
+    #   own records    the count of full masters (also in a small plugin)
+    #   small master   0xFE | small-master number << 12 | 12-bit object
+    #   medium master  0xFD | medium-master number << 16 | 16-bit object
+    # So a Starfield reference can't be encoded without each master's kind, from its header.
+
+    @property
+    def is_starfield(self) -> bool:
+        return is_starfield_version(self.header.version)
+
+    def set_master_kind(self, name: str, kind: str) -> None:
+        """Say what kind of plugin a master is ('full', 'small' or 'medium'), for a Starfield
+        plugin whose masters are neither loaded nor on disk where it can find them."""
+        if kind not in ('full', 'small', 'medium'):
+            raise ValueError(f"master kind must be full, small or medium, not {kind!r}")
+        self.__dict__.setdefault('_master_kinds', {})[name.lower()] = kind
+
+    def master_kind(self, name: str) -> str:
+        """'full', 'small' or 'medium': a Starfield master's kind, from its header. Looks at a
+        kind set with set_master_kind, the PluginSet's loaded copy, then the file: beside this
+        plugin, or where the PluginSet finds plugins. Raises PluginError if none has it."""
+        kinds = self.__dict__.setdefault('_master_kinds', {})
+        key = name.lower()
+        if key in kinds:
+            return kinds[key]
+        if key == 'starfield.esm':
+            return 'full'                          # the game itself
+        kind = None
+        ps = self.plugin_set
+        loaded = None
+        if ps is not None:              # master lists spell names in any case
+            loaded = ps._plugins.get(name) or next(
+                (p for n, p in ps._plugins.items() if p is not None and n.lower() == key), None)
+        if loaded is not None:
+            kind = 'small' if loaded.header.is_esl else 'medium' if loaded.header.is_medium else 'full'
+        else:
+            paths = []
+            if self.file_path is not None:
+                paths.append(Path(self.file_path).parent / name)
+            if ps is not None:
+                found = ps._resolve_plugin_path(name)
+                if found is not None:
+                    paths.append(Path(found))
+            for path in paths:
+                got = read_tes4_flags(path)
+                if got is not None:
+                    kind = master_kind_from_flags(got[0])
+                    break
+        if kind is None:
+            me = self.file_path.name if self.file_path else 'this plugin'
+            raise PluginError(
+                f"{me}: can't tell whether its master {name} is a full, small or medium plugin: "
+                f"it isn't loaded, beside the plugin, or where the load order finds plugins. "
+                f"Starfield numbers masters by kind, so a FormID can't be written without it "
+                f"(Plugin.set_master_kind says it).")
+        kinds[key] = kind
+        return kind
+
+    def _master_slots(self) -> tuple:
+        """([(kind, number among that kind)] per master position, count of full masters),
+        cached against the master list."""
+        masters = tuple(m.lower() for m in self.header.masters)
+        cached = self.__dict__.get('_slot_cache')
+        if cached is not None and cached[0] == masters:
+            return cached[1]
+        counts = {'full': 0, 'small': 0, 'medium': 0}
+        slots = []
+        for m in self.header.masters:
+            kind = self.master_kind(m)
+            slots.append((kind, counts[kind]))
+            counts[kind] += 1
+        result = (slots, counts['full'], counts)
+        self.__dict__['_slot_cache'] = (masters, result)
+        return result
+
+    def own_file_index(self) -> int:
+        """The file-index byte of this plugin's own records."""
+        if not self.is_starfield:
+            return len(self.header.masters)
+        return self._master_slots()[1]
+
+    def encode_form_id(self, master_index: Optional[int], object_index: int) -> int:
+        """The raw FormID for `object_index` in the master at `master_index` (its position in
+        header.masters), or in this plugin itself when master_index is None."""
+        if master_index is None:
+            return (self.own_file_index() << 24) | (object_index & 0xFFFFFF)
+        if not self.is_starfield:
+            return (master_index << 24) | (object_index & 0xFFFFFF)
+        kind, number = self._master_slots()[0][master_index]
+        if kind == 'small':
+            if object_index > 0xFFF:
+                raise PluginError(f"object {object_index:#x} is too big for a small master")
+            return (0xFE << 24) | (number << 12) | object_index
+        if kind == 'medium':
+            if object_index > 0xFFFF:
+                raise PluginError(f"object {object_index:#x} is too big for a medium master")
+            return (0xFD << 24) | (number << 16) | object_index
+        return (number << 24) | (object_index & 0xFFFFFF)
+
+    def decode_form_id(self, value: int) -> tuple:
+        """(master position in header.masters, or None for this plugin's own record, object
+        index) for a raw FormID read from this file. The local sentinel is an own record.
+        Raises PluginError for a Starfield FormID that names no master."""
+        hi = (value >> 24) & 0xFF
+        if hi == self._LOCAL_SENTINEL:
+            return None, value & 0xFFFFFF
+        if not self.is_starfield:
+            return (hi if hi < len(self.header.masters) else None), value & 0xFFFFFF
+        slots, n_full, counts = self._master_slots()
+        if hi == 0xFE:
+            want, obj = ('small', (value >> 12) & 0xFFF), value & 0xFFF
+        elif hi == 0xFD:
+            want, obj = ('medium', (value >> 16) & 0xFF), value & 0xFFFF
+        else:
+            if hi >= n_full:
+                return None, value & 0xFFFFFF
+            want, obj = ('full', hi), value & 0xFFFFFF
+        for i, slot in enumerate(slots):
+            if slot == want:
+                return i, obj
+        # A small (or medium) plugin can also number its own records past its small (medium)
+        # masters: Bethesda's SFBGS047.esm (small) writes its own as FE001xxx after one small
+        # master.
+        if want[1] == counts[want[0]]:
+            return None, obj
+        me = self.file_path.name if self.file_path else 'this plugin'
+        raise PluginError(f"{me}: FormID {value:08X} names no master ({want[0]} #{want[1]})")
+
     def normalize_form_id(self, form_id: Union[FormID, int]) -> AbsoluteFormID:
         """Convert a FormID from this plugin's master-list indexing to
         load-order indexing.
@@ -511,10 +685,13 @@ class Plugin:
             # The sentinel will be resolved at save time.
             return AbsoluteFormID(form_id.value)
 
-        is_self_ref = file_idx >= len(masters)
+        # Which master (or this plugin) the file-index byte names, and the object it carries:
+        # by position in Skyrim and Fallout 4, by kind in Starfield (see decode_form_id).
+        master_idx, object_index = self.decode_form_id(form_id.value)
+        is_self_ref = master_idx is None
 
         if not is_self_ref:
-            master_name = masters[file_idx]
+            master_name = masters[master_idx]
         elif self.file_path:
             master_name = self.file_path.name
         else:
@@ -523,8 +700,7 @@ class Plugin:
         # Map through the load order's game-style index so light (ESL/ESPFE)
         # masters land in the 0xFE namespace and full masters are counted on
         # their own — a raw list position overflows once there are >255 entries.
-        abs_fid = self.plugin_set.absolute_form_id(
-            master_name, form_id.object_index)
+        abs_fid = self.plugin_set.absolute_form_id(master_name, object_index)
         if abs_fid is None:
             if is_self_ref:
                 # One of OUR OWN records, in a plugin the load order
@@ -544,7 +720,7 @@ class Plugin:
                 # with 7 masters had its own subrace 0x07000806 come back
                 # out as CellanRace.esp's 0x04000806.
                 return AbsoluteFormID(
-                    (self._LOCAL_SENTINEL << 24) | form_id.object_index)
+                    (self._LOCAL_SENTINEL << 24) | object_index)
             import logging
             logging.getLogger(__name__).error(
                 "Plugin %s references master %r which is not in the "
@@ -607,7 +783,7 @@ class Plugin:
         # Find or add this master in our master list
         for i, m in enumerate(self.header.masters):
             if m.lower() == master_name.lower():
-                return (i << 24) | object_index
+                return self.encode_form_id(i, object_index)
 
         # Not found — add it lazily. add_master can decline (it refuses
         # a self-add), so confirm it landed rather than trusting
@@ -615,7 +791,7 @@ class Plugin:
         self.add_master(master_name)
         for i, m in enumerate(self.header.masters):
             if m.lower() == master_name.lower():
-                return (i << 24) | object_index
+                return self.encode_form_id(i, object_index)
         return form_id.value
 
 
@@ -686,15 +862,16 @@ class Plugin:
         from the source's master ordering to the destination's. Lazily
         adds the referenced master if not already present.
         """
-        master_idx = (form_id >> 24) & 0xFF
-        obj_id = form_id & 0x00FFFFFF
+        # Which master the source's file-index byte names (by kind in Starfield, see
+        # decode_form_id), and the object it carries.
+        master_idx, obj_id = source_plugin.decode_form_id(form_id)
 
         # Determine the master name in the source
         src_masters = source_plugin.header.masters
-        if master_idx < len(src_masters):
+        if master_idx is not None:
             master_name = src_masters[master_idx]
         elif source_plugin.file_path:
-            # Index == len(masters) means the source file itself
+            # The source file itself
             master_name = source_plugin.file_path.name
         else:
             return form_id  # Can't remap
@@ -702,12 +879,12 @@ class Plugin:
         # Find that master's index in our master list
         for i, m in enumerate(self.header.masters):
             if m.lower() == master_name.lower():
-                return (i << 24) | obj_id
+                return self.encode_form_id(i, obj_id)
 
         # Not found — add it lazily
         self.add_master(master_name)
         new_idx = len(self.header.masters) - 1
-        return (new_idx << 24) | obj_id
+        return self.encode_form_id(new_idx, obj_id)
 
     # Subrecord signatures that contain localized string IDs
     _LOCALIZED_STRING_SIGS = {'FULL', 'SHRT', 'DESC', 'NNAM', 'ITXT'}
@@ -1067,6 +1244,9 @@ class Plugin:
                 return (new_pos[hi] << 24) | (fid & 0xFFFFFF)
             return fid
 
+        if self.is_starfield:
+            return self._sort_masters_by_kind(order, new_pos)
+
         with self._lock:
             for rec in self.records:
                 hi = (rec.form_id.value >> 24) & 0xFF
@@ -1078,6 +1258,45 @@ class Plugin:
             self.header.masters = [self.header.masters[i] for i in order]
             self.header.master_sizes = [
                 self.header.master_sizes[i] for i in order]
+        return True
+
+    def _sort_masters_by_kind(self, order: list, new_pos: list) -> bool:
+        """sort_masters for Starfield: a FormID is decoded against the old master list (by kind)
+        and encoded against the new one, its own records' index following the full masters."""
+        old = (list(self.header.masters), list(self.header.master_sizes))
+        decoded = {}
+
+        def decode(fid: int):
+            if (fid >> 24) & 0xFF == self._LOCAL_SENTINEL:
+                return None
+            if fid not in decoded:
+                decoded[fid] = self.decode_form_id(fid)
+            return decoded[fid]
+
+        with self._lock:
+            # Decode everything against the old list first: encoding needs the new one.
+            touched = []
+            for rec in self.records:
+                touched.append((rec, decode(rec.form_id.value)))
+                self._remap_subrecord_formids(rec, remap_fn=lambda fid: (decode(fid), fid)[1])
+
+            self.header.masters = [old[0][i] for i in order]
+            self.header.master_sizes = [old[1][i] for i in order] if old[1] else []
+
+            def encode(fid: int) -> int:
+                got = decoded.get(fid)
+                if got is None:
+                    return fid
+                master, obj = got
+                return self.encode_form_id(None if master is None else new_pos[master], obj)
+
+            for rec, got in touched:
+                if got is not None:
+                    new = encode(rec.form_id.value)
+                    if new != rec.form_id.value:
+                        rec.form_id = FormID(new)
+                        rec.modified = True
+                self._remap_subrecord_formids(rec, remap_fn=encode)
         return True
 
 
@@ -1191,13 +1410,11 @@ class Plugin:
         Subrecord-level sentinel FormIDs are handled by
         _apply_local_formid_fixups via the write_form_id fixup list.
         """
-        local_index = len(self.header.masters)
         sentinel = self._LOCAL_SENTINEL
-
         for record in getattr(self, '_new_records', ()):
             if record.form_id.file_index == sentinel:
                 record.form_id = FormID(
-                    (local_index << 24) | record.form_id.object_index)
+                    self.encode_form_id(None, record.form_id.object_index))
 
     def _count_records_and_groups(self) -> int:
         """Count all records and groups (HEDR num_records includes both)."""
@@ -1310,12 +1527,11 @@ class Plugin:
         if not fixups:
             return
         import struct as _struct
-        local_index = len(self.header.masters)
         for sr, offset in fixups:
             if offset + 4 <= len(sr.data):
                 fid = _struct.unpack_from('<I', sr.data, offset)[0]
                 if (fid >> 24) == self._LOCAL_SENTINEL:
-                    new_fid = (local_index << 24) | (fid & 0x00FFFFFF)
+                    new_fid = self.encode_form_id(None, fid & 0x00FFFFFF)
                     new_data = bytearray(sr.data)
                     _struct.pack_into('<I', new_data, offset, new_fid)
                     sr.data = new_data
@@ -1421,6 +1637,8 @@ class Plugin:
 
         # This plugin's own records: its own file index, or the sentinel a new record carries
         # until save() assigns that index.
+        if self.is_starfield:
+            return issues + self._validate_starfield_ids()
         own = {len(self.header.masters), self._LOCAL_SENTINEL}
         if self.header.is_esl:
             esl_records = [r for r in self.records if r.form_id.file_index in own]
@@ -1437,6 +1655,24 @@ class Plugin:
                 issues.append(
                     f"FormID references unknown master file: {record.form_id}")
 
+        return issues
+
+    def _validate_starfield_ids(self) -> List[str]:
+        """validate() for Starfield, whose file-index byte names masters by kind."""
+        issues = []
+        own = []
+        for record in self.records:
+            try:
+                master, obj = self.decode_form_id(record.form_id.value)
+            except PluginError as e:
+                issues.append(str(e))
+                continue
+            if master is None:
+                own.append((record, obj))
+        if self.header.is_esl:
+            if len(own) > 2048:
+                issues.append(f"ESL file has {len(own)} records, maximum is 2048")
+            issues += [f"ESL FormID out of range: {r.form_id}" for r, obj in own if obj >= 0x1000]
         return issues
 
     def get_statistics(self) -> Dict[str, Any]:

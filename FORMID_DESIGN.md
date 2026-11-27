@@ -22,6 +22,33 @@ Record 0x3A in Dawnguard.esm is `0x01003A` in PluginA but `0x02003A`
 in PluginB. When copying a record from PluginA to PluginB, all FormID
 references must be remapped.
 
+### Starfield numbers masters by kind, not position
+
+That's Skyrim and Fallout 4, where an ESL master is numbered by its
+position too (tests/test_esl_override_formid.py). A Starfield plugin
+(HEDR 0.96) numbers its masters by kind, measured on CK-written plugins
+(2026-11-26, tests/test_sf_master_encoding.py):
+
+| FormID names            | On disk                                         |
+|-------------------------|-------------------------------------------------|
+| a full master           | its number among the FULL masters               |
+| the plugin's own record | the count of full masters (also in a small plugin) |
+| a small (0x100) master  | `FE` + 12-bit small-master number + 12-bit object |
+| a medium (0x400) master | `FD` + 8-bit medium-master number + 16-bit object |
+
+Starfield's TES4 flags are 0x100 Small, 0x200 Update, 0x400 Medium
+(xEdit sf1); `header.is_esl` is the Small flag and `header.is_medium` the
+Medium one. So encoding needs each master's kind, from its header:
+`Plugin.master_kind` looks at a kind set with `set_master_kind`, the
+PluginSet's loaded copy, then the file beside the plugin or where the
+load order finds plugins, and raises rather than guess. Starfield.esm is
+always full. `Plugin.decode_form_id` / `encode_form_id` /
+`own_file_index` are the one place the rule lives; normalize,
+denormalize, the save-time stamping, `remap_formid`, `sort_masters`,
+`validate` and `PluginSet` resolution all go through them. Bethesda's
+own small SFBGS047.esm writes its own records as `FE001xxx` after one
+small master; that reads as its own too.
+
 ## Current esplib Implementation
 
 ### Loading

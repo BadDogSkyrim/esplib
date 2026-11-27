@@ -336,6 +336,17 @@ class PluginSet:
         masters = plugin.header.masters
         num_masters = len(masters)
 
+        if plugin.is_starfield:
+            # Starfield's file-index byte names masters by kind (Plugin.decode_form_id).
+            try:
+                master_idx, obj = plugin.decode_form_id(form_id.value)
+            except PluginError:
+                return None
+            if master_idx is not None:
+                return self.absolute_form_id(masters[master_idx], obj)
+            plugin_name = plugin.file_path.name if plugin.file_path else None
+            return self.absolute_form_id(plugin_name, obj) if plugin_name else None
+
         if file_idx < num_masters:
             # References a master -- map to its game-style load-order index.
             return self.absolute_form_id(masters[file_idx],
