@@ -612,17 +612,56 @@ class Plugin:
         self.__dict__['_slot_cache'] = (masters, result)
         return result
 
-    def own_file_index(self) -> int:
-        """The file-index byte of this plugin's own records."""
+    def full_master_count(self) -> int:
+        """How many masters are full plugins (Starfield); every master elsewhere. A top byte below
+        this names a full master."""
         if not self.is_starfield:
             return len(self.header.masters)
         return self._master_slots()[1]
+
+    def own_kind(self) -> str:
+        """'small', 'medium' or 'full': this plugin's own kind, from its header (Starfield)."""
+        if self.header.is_esl:
+            return 'small'
+        if getattr(self.header, 'is_medium', False):
+            return 'medium'
+        return 'full'
+
+    def own_file_index(self) -> int:
+        """The file-index byte (top byte) of this plugin's own records: the count of masters in
+        Skyrim and Fallout 4; in Starfield the count of full masters for a full plugin, FE for a
+        small one and FD for a medium one (see own_prefix)."""
+        if not self.is_starfield:
+            return len(self.header.masters)
+        return self.own_prefix()[0] >> 24
+
+    def own_prefix(self) -> tuple:
+        """(prefix, mask): a raw FormID v is written as one of this plugin's own records when
+        v & mask == prefix. Starfield numbers its own records as the next master of its own kind,
+        as Bethesda's plugins do (SFBGS004 FE000xxx; SFBGS047, after one small master, FE001xxx):
+        a full plugin after its full masters, a small one FE + its small-master count, a medium
+        one FD + its medium-master count. decode_form_id also reads a small plugin's own records
+        numbered after its full masters, as some mod plugins write them."""
+        if not self.is_starfield:
+            return len(self.header.masters) << 24, 0xFF000000
+        _, n_full, counts = self._master_slots()
+        kind = self.own_kind()
+        if kind == 'small':
+            return (0xFE << 24) | (counts['small'] << 12), 0xFFFFF000
+        if kind == 'medium':
+            return (0xFD << 24) | (counts['medium'] << 16), 0xFFFF0000
+        return n_full << 24, 0xFF000000
 
     def encode_form_id(self, master_index: Optional[int], object_index: int) -> int:
         """The raw FormID for `object_index` in the master at `master_index` (its position in
         header.masters), or in this plugin itself when master_index is None."""
         if master_index is None:
-            return (self.own_file_index() << 24) | (object_index & 0xFFFFFF)
+            prefix, mask = self.own_prefix()
+            if object_index & mask & 0x00FFFFFF:
+                me = self.file_path.name if self.file_path else 'this plugin'
+                raise PluginError(f"{me}: own object {object_index:#x} is too big for a "
+                                  f"{self.own_kind()} plugin")
+            return prefix | (object_index & ~mask & 0xFFFFFFFF)
         if not self.is_starfield:
             return (master_index << 24) | (object_index & 0xFFFFFF)
         kind, number = self._master_slots()[0][master_index]

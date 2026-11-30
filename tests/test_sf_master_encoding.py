@@ -3,11 +3,21 @@
 Measured on CK-written plugins (Bad Dog's Data, 2026-11-26):
 
     full master          its number among the FULL masters             (every file)
-    the plugin's own     the COUNT of full masters, even in a small     CM-MegaMod 02,
-      records            plugin                                         SeamlessCityInteriors 01
     small (0x100)        FE + 12-bit small-master number + 12-bit obj   GSN-World -> GSN FE000838
     medium (0x400)       FD + 8-bit medium-master number + 16-bit obj   CM-NPC Morphs overrides an
                                                                         SFBGS003 NPC as FD000E99
+
+The plugin's own records are numbered as the next master of the plugin's own kind (2026-11-30):
+
+    full plugin          the count of full masters                      SeamlessCityInteriors 01
+    small plugin         FE + the count of small masters + 12-bit obj   SFBGS004 FE000xxx,
+                                                                        SFBGS047 FE001xxx
+    medium plugin        FD + the count of medium masters + 16-bit obj
+
+That is how Bethesda writes them, and xEdit calls anything else a HITME ("internal file FormID is
+a HITME: 020008A8 (should be FE0008A8)"). Some mod light plugins (GSN.esm, CM-MegaMod.esm) write
+the count of full masters instead, and the game takes them, so that form still reads as the
+plugin's own; esplib just doesn't write it.
 
 Fallout 4 and Skyrim number masters by position, ESL masters included (test_esl_override_formid).
 esplib used the positional scheme for Starfield too, so once a plugin had a small or medium master
@@ -103,12 +113,12 @@ def load_order(tmp_path, names):
     return ps
 
 
-def build_patch(tmp_path, small=True):
+def build_patch(tmp_path, small=True, medium=False):
     """A patch mastering all four, with a list referencing a record in each and one of its own,
     and an override of Mid's keyword. Returns its path."""
     names = [n for n, _ in MASTERS]
     ps = load_order(tmp_path, names)
-    patch = sf_plugin(tmp_path / 'Patch.esm', names, small=small)
+    patch = sf_plugin(tmp_path / 'Patch.esm', names, small=small, medium=medium)
     patch.plugin_set = ps
     lst = Record('FLST', FormID(0))
     lst.add_subrecord('EDID', 'Patch_List')
@@ -154,7 +164,7 @@ def test_references_are_written_the_starfield_way(world):
     raw = raw_records(build_patch(world))
     obj = {n: raw_records(world / n)[f'{n[:-4]}_K'][0] & 0xFFF for n, _ in MASTERS}
     own_fid = raw['Patch_Own'][0]
-    assert own_fid >> 24 == 2, f'own records: the count of full masters (Base, Other): {own_fid:08X}'
+    assert own_fid >> 12 == 0xFE001, f'a small plugin: FE + the count of small masters (Tiny): {own_fid:08X}'
     assert raw['Patch_List'][1] == [
         0x00000000 | obj['Base.esm'],                    # Base: full master 0
         0xFE000000 | obj['Tiny.esm'],                    # Tiny: small master 0
@@ -165,9 +175,37 @@ def test_references_are_written_the_starfield_way(world):
     assert raw['Mid_K'][0] == 0xFD000000 | obj['Mid.esm'], 'an override of a medium master is FD'
 
 
-def test_a_full_patch_numbers_its_own_records_the_same_way(world):
+def test_a_full_patch_numbers_its_own_records_after_its_full_masters(world):
     raw = raw_records(build_patch(world, small=False))
-    assert raw['Patch_Own'][0] >> 24 == 2
+    assert raw['Patch_Own'][0] >> 24 == 2, 'the count of full masters (Base, Other)'
+
+
+def test_a_medium_patch_numbers_its_own_records_after_its_medium_masters(world):
+    raw = raw_records(build_patch(world, small=False, medium=True))
+    own_fid = raw['Patch_Own'][0]
+    assert own_fid >> 16 == 0xFD01, f'FD + the count of medium masters (Mid): {own_fid:08X}'
+    assert raw['Patch_List'][1][-1] == own_fid, 'and a reference to it reads the same'
+
+
+def test_a_small_plugins_own_records_must_fit_12_bits(world):
+    ps = load_order(world, [n for n, _ in MASTERS])
+    patch = sf_plugin(world / 'Small.esm', ['Base.esm'], small=True)
+    patch.plugin_set = ps
+    assert patch.encode_form_id(None, 0xFFF) == 0xFE000FFF
+    from esplib.exceptions import PluginError
+    with pytest.raises(PluginError):
+        patch.encode_form_id(None, 0x1000)
+
+
+def test_own_records_in_the_full_count_form_still_read_as_own(world):
+    """Mod light plugins (GSN.esm, CM-MegaMod.esm) and FSFTools before 2026-11-30 number a small
+    plugin's own records with the count of full masters. They're still the plugin's own."""
+    ps = load_order(world, [n for n, _ in MASTERS])
+    patch = sf_plugin(world / 'Old.esm', [n for n, _ in MASTERS], small=True)
+    patch.plugin_set = ps
+    assert patch.decode_form_id(0x02000801) == (None, 0x801)
+    assert patch.decode_form_id(0xFE001801) == (None, 0x801)
+    assert patch.encode_form_id(None, 0x801) == 0xFE001801, 'written the Bethesda way'
 
 
 def test_references_read_back_to_the_right_records(world):
@@ -266,3 +304,25 @@ def test_ck_medium_override_overrides_the_medium_master(monkeypatch):
     rec = next(r for r in morphs.records if int(r.form_id.value) >> 24 == 0xFD)
     chain = ps.get_override_chain(morphs.normalize_form_id(rec.form_id))
     assert chain is not None and chain[0].plugin.file_path.name == 'SFBGS003.esm', rec.editor_id
+
+
+@pytest.mark.parametrize('names, small_masters', [
+    (['Starfield.esm', 'SFBGS004.esm'], 0),
+    (['Starfield.esm', 'SFBGS004.esm', 'SFBGS00D.esm', 'SFBGS047.esm'], 1),
+])
+def test_bethesda_small_plugins_own_records_encode_as_written(monkeypatch, names, small_masters):
+    """Bethesda's small plugins write their own records as FE + the count of their small masters
+    (SFBGS004 FE000xxx; SFBGS047, after one small master, FE001xxx). esplib writes them the same."""
+    me = names[-1]
+    ps = _real(monkeypatch, names, {me: None})
+    p = ps.get_plugin(me)
+    assert {m.lower() for m in p.header.masters} <= {n.lower() for n in names[:-1]}, p.header.masters
+    own = 0
+    for rec in p.records:
+        raw = int(rec.form_id.value)
+        master, obj = p.decode_form_id(raw)
+        if master is None:
+            assert raw >> 12 == 0xFE000 | small_masters, f'{rec.editor_id} {raw:08X}'
+            assert p.encode_form_id(None, obj) == raw, f'{rec.editor_id} {raw:08X}'
+            own += 1
+    assert own > 0
